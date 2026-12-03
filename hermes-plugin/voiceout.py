@@ -39,7 +39,6 @@ import re
 import struct
 import threading
 import time
-import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -59,13 +58,18 @@ def _root() -> Path:
 
 PREFS_NAME = "voiceout.yaml"
 CARDS_DIR = "cards"
-SEED_DIR = "seed"
-
-# Seed pack: pinned release asset (10 refs + manifest.json), verified by exact hash.
-SEED_URL = ("https://github.com/borealBytes/hermes-wearos/releases/download/"
-            "voiceout-seed-v1/seed-pack-v1.tar.gz")
-SEED_SHA256 = "PENDING"          # set when the pack is cut (tools/voiceout_seed_cut.py)
+# card ids double as filenames (cards/<cid>.wav) — the ONLY shape accepted from
+# a watch's merge delta or used in a synth path (Nous #151546 round 2).
+_CARD_KEY_RE = re.compile(r"[a-z0-9-]{1,64}")
 SPEED_MIN, SPEED_MAX, SPEED_DEFAULT = 0.5, 2.0, 1.0
+# CHUNK MODE (owner ruling 2026-11-11): 'sentence' = the issue #7 sentence-by-
+# sentence lane; 'paragraph' (the DEFAULT) renders one paragraph per draw — the
+# owner's ear found sentence-sized draws lag between clips and shift timbre at
+# every boundary ("voice changes too much"); a paragraph is one prosodic unit,
+# one cache entry. A paragraph over _PARA_CAP chars falls back to sentence cuts
+# (latency honesty), and text with no blank-line breaks has no paragraphs to
+# respect — it follows the same cap rule.
+CHUNK_MODES, CHUNK_DEFAULT = ("sentence", "paragraph"), "paragraph"
 SCRIPTED_PROMPT = ("Your cron digest is ready: three farm alerts, no incidents, "
                    "sprayer window opens Thursday at six ten.")   # 17 words, for ref_rate
 WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9'.\-]*")
@@ -75,7 +79,7 @@ def _default_prefs() -> dict:
     return {
         "rev": 1,
         "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "global": {"speed": SPEED_DEFAULT, "karaoke": True},
+        "global": {"speed": SPEED_DEFAULT, "karaoke": True, "chunk": CHUNK_DEFAULT},
         "modes": {},            # agent -> "gateway" | "watch" | "off"
         "voices": {},           # agent -> card_id ("" = system default)
         "cards": {},            # card_id -> {ref_rate, words_per_min, source, license, seeded}
@@ -129,6 +133,13 @@ def merge_prefs(remote: dict) -> dict:
         for section in ("global", "modes", "voices", "cards"):
             delta = remote.get(section) or {}
             if isinstance(delta, dict):
+                if section == "cards":
+                    # Catalog review round 2 (Nous #151546): merged card keys
+                    # become FILE NAMES (cards/<cid>.wav). A watch-sent key like
+                    # '../../x' would escape the cards dir — accept nothing that
+                    # isn't the shape card_create itself mints.
+                    delta = {k: v for k, v in delta.items()
+                             if _CARD_KEY_RE.fullmatch(str(k))}
                 merged = dict(local.get(section) or {})
                 merged.update(delta)
                 local[section] = merged
@@ -174,6 +185,23 @@ def set_speed(speed: float) -> dict:
         return _save_and_return(p)
 
 
+def set_chunk_mode(mode: str) -> dict:
+    """Watch/desktop voice-out chunking: 'sentence' (issue #7 original) or
+    'paragraph' (default since 2026-11-11). Unknown names are refused loudly —
+    the pane shows the refusal copy in its note line (never a silent no-op)."""
+    m = str(mode).strip().lower()
+    if m not in CHUNK_MODES:
+        return {"ok": False, "error": f"chunk mode must be one of {list(CHUNK_MODES)}"}
+    with LOCK:
+        p = read_prefs()
+        p.setdefault("global", {})["chunk"] = m
+        return _save_and_return(p)
+
+
+def chunk_mode() -> str:
+    return str((read_prefs().get("global") or {}).get("chunk", CHUNK_DEFAULT))
+
+
 def set_karaoke(on: bool) -> dict:
     with LOCK:
         p = read_prefs()
@@ -183,22 +211,68 @@ def set_karaoke(on: bool) -> dict:
 
 # ------------------------------------------------------------------ cards
 
+def _syllable_wpm(wav_bytes: bytes, voiced: float) -> float:
+    """Freeform pace without a transcript: count syllable nuclei in the energy
+    envelope (10 ms hops / 40 ms windows, 3-tap smooth, prominence gate at
+    floor+25% of range, 120 ms refractory) and divide by the English mean
+    1.65 syllables/word. An ESTIMATE, flagged as such on the card — the
+    owner's freeform enrollment law (2026-11-11) retired read-off-the-page
+    scripts on the watch, and pace still has to be real: a fast take must
+    measure fast."""
+    rate, sm = _wav_parse(wav_bytes)
+    hop = max(1, int(rate * 0.01))
+    win = max(1, int(rate * 0.04))
+    env = []
+    for k in range(0, len(sm) - win + 1, hop):
+        seg = sm[k:k + win]
+        env.append(sum(s * s for s in seg) / win)
+    if len(env) < 5:
+        return 0.0
+    sm3 = [(env[i - 1] + env[i] + env[i + 1]) / 3.0 for i in range(1, len(env) - 1)]
+    srt = sorted(sm3)
+    floor, peak = srt[len(srt) // 5], srt[-1]
+    if peak <= floor * 1.5:
+        return 0.0
+    gate = floor + 0.25 * (peak - floor)
+    refr = max(1, int(0.12 / 0.01))            # frames (hop is 10 ms)
+    syl, last = 0, -10**9
+    for i in range(1, len(sm3) - 1):
+        if (sm3[i] > gate and sm3[i] >= sm3[i - 1] and sm3[i] >= sm3[i + 1]
+                and (sm3[i] > sm3[i - 1] or sm3[i] > sm3[i + 1])
+                and i - last >= refr):
+            syl += 1
+            last = i
+    span_min = (voiced / 60.0) if voiced > 0 else len(sm) / rate / 60.0
+    if span_min <= 0:
+        return 0.0
+    return (syl / span_min) / 1.65
+
+
 def measure_ref_rate(wav_bytes: bytes, transcript: Optional[str] = None) -> dict:
     """Words-per-minute of the reference, measured — never assumed.
 
-    With a transcript (the scripted prompt): wpm = words / voiced-seconds, silence
-    trimmed by stdlib energy VAD. Without one but with Parakeet present, callers pass
-    the transcription; if neither, refuse rather than guess a pace.
+    Three lanes, honest about which one ran (`rate_source` on the card):
+      transcript given   → wpm = words / voiced-seconds.  'measured'
+      transcript == ""   → freeform take (owner law 2026-11-11: talk 3-12 s,
+                           say ANYTHING): syllable-envelope estimate. 'syllabic-est'
+      transcript None    → legacy/scripted default (seed pack, pane demo). 'measured'
     """
     voiced = _voiced_seconds(wav_bytes)
-    if transcript is None:
-        transcript = SCRIPTED_PROMPT          # recorder UI reads the card; the doc matches
-    n = len(WORD_RE.findall(transcript))
     if voiced < 0.5:
         raise ValueError("reference is (nearly) all silence — record 3s of actual speech")
-    wpm = n / voiced * 60.0
+    if transcript == "":
+        wpm = _syllable_wpm(wav_bytes, voiced)
+        n = max(1, int(round(wpm * voiced / 60.0)))
+        src = "syllabic-est"
+    else:
+        if transcript is None:
+            transcript = SCRIPTED_PROMPT      # seed/pane lane: the doc matches the words
+        n = len(WORD_RE.findall(transcript))
+        wpm = n / voiced * 60.0
+        src = "measured"
     return {"ref_rate": round(wpm, 1), "voiced_s": round(voiced, 2),
-            "words": n, "seconds_total": round(_wav_duration(wav_bytes), 2)}
+            "words": n, "seconds_total": round(_wav_duration(wav_bytes), 2),
+            "rate_source": src}
 
 
 def _wav_parse(wav_bytes: bytes) -> tuple[int, list[int]]:
@@ -308,6 +382,11 @@ def create_card(wav_bytes: bytes, label: str, source: str = "watch-record",
         root = _root() / CARDS_DIR
         root.mkdir(parents=True, exist_ok=True)
         (root / f"{card_id}.wav").write_bytes(wav_bytes)
+        if transcript == "":                # freeform enrollment lane
+            rate0, _ = _wav_parse(wav_bytes)
+            got = _transcribe(wav_bytes, rate0)
+            if len(got.split()) >= 2:       # real words beat any estimate
+                transcript = got[:600]
         meta = measure_ref_rate(wav_bytes, transcript)
         p.setdefault("cards", {})[card_id] = {
             "label": label[:48], "source": source, "license": license_,
@@ -322,49 +401,42 @@ def create_card(wav_bytes: bytes, label: str, source: str = "watch-record",
     return {"card_id": card_id, **p["cards"][card_id]}
 
 
+def rename_card(card_id: str, label: str) -> dict:
+    """Display label swapped on the SAME card_id (owner law 2026-11-11): the
+    id is the unchanging uuid nobody sees — voices bound to a card, the watch
+    list, and every dropdown update the moment the rev does, because 'name'
+    was always just a label. Free text, capped like at creation."""
+    label = re.sub(r"[\x00-\x1f\x7f]", "", label).strip()[:48] or card_id[:48]
+    with LOCK:
+        p = read_prefs()
+        card = (p.get("cards") or {}).get(card_id)
+        if not card:
+            raise KeyError(f"no such voice card: {card_id}")
+        card["label"] = label
+        return _save_and_return(p)
+
+
 def delete_card(card_id: str) -> dict:
     with LOCK:
         p = read_prefs()
         cards = p.get("cards") or {}
         if card_id in cards:
+            was_default = (p.get("voices") or {}).get("__default__") == card_id
             cards.pop(card_id)
             for agent, bound in (p.get("voices") or {}).items():
                 if bound == card_id:
                     p["voices"][agent] = ""          # unbind, never orphan a reference
-            ( _root() / CARDS_DIR / f"{card_id}.wav").unlink(missing_ok=True)
+            for suffix in (".wav", ".wav.codes.pt"):
+                # the runner's reference-codes cache dies with its card
+                (_root() / CARDS_DIR / f"{card_id}{suffix}").unlink(missing_ok=True)
+            if was_default and cards:
+                # A checkbox panel where NOTHING is checked answers nobody:
+                # hand the default to the newest survivor (owner 2026-11-11 —
+                # after deleting the default voice the picker showed no tick
+                # anywhere and looked broken).
+                p["voices"]["__default__"] = max(
+                    cards.items(), key=lambda kv: kv[1].get("created") or 0)[0]
         return _save_and_return(p)
-
-
-# ------------------------------------------------------------------ seed pack
-
-def ensure_seeds(force: bool = False) -> dict:
-    """Fetch+verify the 10-voice seed pack once. Returns {ok, seeded:[ids], detail}."""
-    root = _root()
-    done = root / ".seeds-done"
-    if done.is_file() and not force:
-        with LOCK:
-            p = read_prefs()
-        return {"ok": True, "seeded": [c for c, m in (p.get("cards") or {}).items()
-                                       if m.get("seeded")], "detail": "already seeded"}
-    try:
-        import tarfile
-        import io
-        blob = urllib.request.urlopen(SEED_URL, timeout=60).read()
-        if SEED_SHA256 != "PENDING" and hashlib.sha256(blob).hexdigest() != SEED_SHA256:
-            return {"ok": False, "seeded": [], "detail": "seed pack checksum mismatch"}
-        out: list[str] = []
-        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
-            manifest = json.load(tf.extractfile("manifest.json"))
-            for entry in manifest.get("voices", []):
-                wav = tf.extractfile(entry["file"]).read()
-                card = create_card(wav, entry["label"], source="seed-pack",
-                                   license_=entry.get("license", "CC0"),
-                                   transcript=entry.get("transcript"), seeded=True)
-                out.append(card["card_id"])
-        done.write_text(json.dumps(out))
-        return {"ok": True, "seeded": out, "detail": f"fetched {len(blob)} bytes, verified"}
-    except Exception as exc:                       # network optional; never crash the pane
-        return {"ok": False, "seeded": [], "detail": f"{type(exc).__name__}: {exc}"}
 
 
 # ------------------------------------------------------------------ synthesis
@@ -385,19 +457,84 @@ def register_aligner(name: str, fn: Callable) -> None:
     _ALIGN[name] = fn
 
 
+_TRANSCRIBERS: "dict[str, Callable]" = {}
+
+
+def register_transcriber(name: str, fn: Callable) -> None:
+    """ASR adapters that can turn a freeform enrollment take into words.
+    Owner law 2026-11-11: zero-shot freeform takes should NOT guess the
+    reference words — the gateway already ships Parakeet for voice-in, so
+    the same model HEARS what the wearer said and the card stores the real
+    transcript (exact ref_rate, honest audition). Absent engine, the
+    syllable-envelope estimate stands; nothing is ever invented."""
+    _TRANSCRIBERS[name] = fn
+
+
+_PENDING_TRIED = False
+
+
+def transcribe_pending() -> int:
+    """Backfill: every card WITHOUT words gets another listen (owner law
+    2026-11-11: transcription is automatic whenever a voice is added — a take
+    recorded while the ASR engine was down/busy must not stay deaf forever).
+    Cheap stat scan, then one Parakeet run per deaf card; fills transcript +
+    re-measures pace (syllabic-est cards get upgraded to measured). One
+    attempt per process; creation-time transcription covers the normal path.
+    Returns how many cards were healed."""
+    global _PENDING_TRIED
+    if _PENDING_TRIED or not _TRANSCRIBERS:
+        return 0
+    _PENDING_TRIED = True
+    healed: list = []
+    p = read_prefs()
+    for cid, card in (p.get("cards") or {}).items():
+        if card.get("transcript"):
+            continue
+        wav = _root() / CARDS_DIR / f"{cid}.wav"
+        if not wav.is_file():
+            continue
+        try:
+            blob = wav.read_bytes()
+            rate0, _sm = _wav_parse(blob)
+            got = _transcribe(blob, rate0)
+        except Exception:
+            continue
+        if len(got.split()) >= 2:
+            healed.append((cid, got, blob, rate0))
+    if not healed:
+        return 0
+    with LOCK:
+        p = read_prefs()
+        for cid, got, blob, rate0 in healed:
+            card = (p.get("cards") or {}).get(cid)
+            if not card or card.get("transcript"):
+                continue
+            card["transcript"] = got[:600]
+            card.update(measure_ref_rate(blob, got))
+        _save_and_return(p)
+    return len(healed)
+
+
+def _transcribe(wav_bytes: bytes, rate: int) -> str:
+    for fn in _TRANSCRIBERS.values():
+        try:
+            txt = (fn(wav_bytes, rate) or "").strip()
+            if txt:
+                return txt
+        except Exception:
+            continue                    # busy engine — next adapter / estimate
+    return ""
+
+
 _SENT_RE = __import__("re").compile(r"(?<=[.!?])\s+")
+_PARA_RE = __import__("re").compile(r"\n\s*\n+")
+_PARA_CAP = 900          # chars; longer paragraphs are sentence-cut for latency
 
 
-def _sentences(text: str, min_len: int = 24) -> list[str]:
-    """The server-side sentence cutter (owner ruling 2026-11-10, issue #7): long
-    replies synthesize SENTENCE BY SENTENCE in BOTH lanes — one mega-generation of a
-    'big old line of text' pins the engine for ages and caches as one giant blob;
-    segments are short draws, cache per sentence, and every repeated sentence across
-    all future replies replays from disk. Short texts stay one clip. Fragments under
-    *min_len* chars (a stray 'U.S.' abbreviation, a clipped '...') merge forward into
-    the following sentence so we never synthesize a 3-char gasp on its own."""
-    if len(text) <= 160:
-        return [text]
+def _sentence_split(text: str, min_len: int) -> list[str]:
+    """The issue #7 cutter: fragments under *min_len* chars (a stray 'U.S.'
+    abbreviation, a clipped '...') merge forward into the following sentence so
+    we never synthesize a 3-char gasp on its own."""
     parts = [p.strip() for p in _SENT_RE.split(text) if p.strip()]
     if len(parts) < 2:
         return [text]
@@ -410,6 +547,33 @@ def _sentences(text: str, min_len: int = 24) -> list[str]:
     if len(merged) > 1 and len(merged[-1]) < min_len:  # tail fragment joins the previous
         merged[-2] = merged[-2] + " " + merged.pop()
     return merged if len(merged) > 1 else [text]
+
+
+def _sentences(text: str, min_len: int = 24, mode: str | None = None) -> list[str]:
+    """The server-side chunk cutter, now MODE-aware (owner ruling 2026-11-11):
+    long replies synthesize in segments in BOTH lanes — segments are cache-keyed
+    draws and every repeated segment across all future replies replays from
+    disk; short texts stay one clip.
+    * 'sentence' — the issue #7 ruling: one sentence per draw (max first-audio
+      speed, but audible gaps/timbre steps between clips).
+    * 'paragraph' (default) — one paragraph per draw: fewer boundaries, steadier
+      prosody; a paragraph beyond _PARA_CAP chars is sentence-cut so no single
+      draw pins the engine for ages (the original #7 concern, kept honest).
+      Text with no blank-line break IS one paragraph: ≤ cap it rides as one
+      clip, over cap it sentence-splits."""
+    mode = (mode or chunk_mode()).strip().lower()
+    if len(text) <= 160:
+        return [text]
+    if mode == "paragraph":
+        paras = [p.strip() for p in _PARA_RE.split(text) if p.strip()]
+        segs: list[str] = []
+        for para in paras or [text]:
+            if len(para) <= _PARA_CAP:
+                segs.append(para)
+            else:
+                segs.extend(_sentence_split(para, min_len))
+        return segs if len(segs) > 1 else [text]
+    return _sentence_split(text, min_len)
 
 
 def _now_speed(p: dict) -> float:
@@ -530,7 +694,7 @@ def synthesize(text: str, agent: str, *, want_words: bool = True,
     # and each sentence renders as its own short, cache-keyed draw — no more single
     # mega-generation of a "big old line of text" ripping the CPU for minutes, and a
     # sentence that ever repeats in ANY future reply replays from disk.
-    segs = _sentences(text)
+    segs = _sentences(text, mode=(p.get("global") or {}).get("chunk", CHUNK_DEFAULT))
     parts = [_render_segment(s, card, card_id, want_words, speed) for s in segs]
     if len(parts) == 1:
         out = dict(parts[0])
@@ -624,7 +788,11 @@ def status() -> dict:
     return {"rev": p.get("rev", 1),
             "speed": (p.get("global") or {}).get("speed", SPEED_DEFAULT),
             "karaoke": (p.get("global") or {}).get("karaoke", True),
+            "chunk": (p.get("global") or {}).get("chunk", CHUNK_DEFAULT),
             "modes": p.get("modes") or {}, "voices": p.get("voices") or {},
             "cards": {cid: {k: v for k, v in m.items() if k != "sha256"}
                       for cid, m in cards.items()},
+            # the EXACT line every enrollment must speak — the watch renders THIS
+            # string so server-side transcript auto-fill stays true (single source).
+            "prompt": SCRIPTED_PROMPT,
             "engine": bool(_SYNTH), "aligner": bool(_ALIGN)}

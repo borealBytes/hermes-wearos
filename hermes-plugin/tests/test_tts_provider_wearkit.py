@@ -118,13 +118,51 @@ def _fake_engine(monkeypatch, texts, wav=None):
         return (wav or _sine_wav(0.5)), 24000
     monkeypatch.setitem(voiceout._SYNTH, "air", air)
     monkeypatch.setattr(voiceout, "read_prefs",
-                        lambda: {"rev": 1, "cards": {}, "global": {"speed": 1.0},
-                                 "modes": {}})
-    return seen
+                        lambda: {"rev": 1, "cards": {},
+                                 "global": {"speed": 1.0, "chunk": "sentence"},
+                                 "modes": {}})   # stub pins the lane each test
+    return seen                                  # asserts on (chunk_mode reads
+                                                 # this stub via read_prefs)
 
 
-def test_stream_yields_one_pcm_chunk_per_sentence(monkeypatch):
+def _sandbox_home(monkeypatch, request):
+    """Point the plugin's prefs root at a throwaway dir so voiceout state writes
+    never land in whoever's home runs pytest. The resolver prefers a CONTEXT-LOCAL
+    override and profile-pin env vars over HERMES_HOME — neutralize all three
+    (exact conftest pattern, 2026-11-10 lesson).
+
+    pytest 9 removed MonkeyPatch.finalize: the old `monkeypatch.finalize(...)` raised
+    AttributeError past a bare except, so the override got set but its reset was never
+    registered — the sandbox home then LEAKED into every later test file (it is what
+    broke test_voiceout's SentenceChunking suite cross-file, 2026-11-11). Registered
+    on `request.addfinalizer`, which every pytest in the support window has."""
+    import tempfile
+    d = tempfile.mkdtemp(prefix="wearos-home-")
+    monkeypatch.setenv("HERMES_HOME", d)
+    try:
+        import hermes_constants as _hc
+        if hasattr(_hc, "set_hermes_home_override"):
+            _token = _hc.set_hermes_home_override(d)
+
+            def _reset():
+                try:
+                    _hc.reset_hermes_home_override(_token)
+                except ValueError:          # token from a dead context: clear anyway
+                    _hc.set_hermes_home_override(None)
+            request.addfinalizer(_reset)
+    except Exception:
+        pass
+    monkeypatch.delenv("HERMES_GATEWAY_PROFILE_PIN", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_PROFILE", raising=False)
+    return d
+
+
+def test_stream_yields_one_pcm_chunk_per_sentence(monkeypatch, request):
+    _sandbox_home(monkeypatch, request)
     seen = _fake_engine(monkeypatch, None)
+    import voiceout
+    voiceout.set_chunk_mode("sentence")   # this test pins the SENTENCE lane;
+    # product default became 'paragraph' 2026-11-11 (see test_chunk_mode.py).
     p = tts_provider.WearKitGatewayProvider()
     chunks = list(p.stream(LONG3, speed=None))
     assert len(seen) == 3 and seen == voiceout_sentences()

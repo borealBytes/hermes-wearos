@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -83,6 +85,7 @@ import dev.hermes.wearos.ui.ChatScreen
 import dev.hermes.wearos.ui.ChatsScreen
 import dev.hermes.wearos.ui.LocalFontScale
 import dev.hermes.wearos.ui.PromptActionSheet
+import dev.hermes.wearos.ui.staleGestureGuard
 import dev.hermes.wearos.ui.PromptEditorOverlay
 import dev.hermes.wearos.ui.PttOverlay
 import dev.hermes.wearos.ui.SessionActionSheet
@@ -155,6 +158,25 @@ class MainActivity : ComponentActivity() {
      * same path for the bezel-less emulator.)
      */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            // BACK-SOURCE PROBE + hardware-only law (owner 2026-11-11: "the only way to exit
+            // settings is the hardware back button" — the system bottom-swipe was ejecting pages
+            // mid-scroll; the work shipped in PR #30, this thread was never filed as an issue).
+            // A gesture-back is a SYNTHESIZED key event; the physical button is not.
+            // Log every source (forensics), swallow synthesized backs while any settings surface
+            // is up, let the hardware key fall through to the dispatcher (page-up / exit).
+            // ON-DEVICE CALIBRATION (PR #30, SM-L705U trace 2026-11-11): Samsung's gesture-nav
+            // back arrives with 0x8 — KeyEvent.FLAG_FROM_SYSTEM ("came from a trusted part of
+            // the system"); the earlier names FLAG_FAKE / FLAG_IS_SYNTHESIZED do not exist as
+            // KeyEvent constants. The hardware key arrived with flags 0 here; the 0x808 mask on
+            // other OEMs is unverified.
+            val synth = (event.flags and 0x808) != 0
+            Log.i("HermesWear", "back key source=${event.source} flags=0x${Integer.toHexString(event.flags)} synthesized=$synth")
+            if (synth && isSettingsSurfaceVisible()) {
+                Log.i("HermesWear", "back-swipe SWALLOWED (settings law)")
+                return true
+            }
+        }
         val steps = when (keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP -> 1
             KeyEvent.KEYCODE_VOLUME_DOWN -> -1
@@ -163,6 +185,14 @@ class MainActivity : ComponentActivity() {
         if (RotaryVolume.rotate(steps)) return true
         return super.onKeyDown(keyCode, event)
     }
+
+    /** True when the settings hub or any of its pages owns the screen (back law applies). */
+    private fun isSettingsSurfaceVisible(): Boolean =
+        settingsVisible[0]
+
+    // Written by the screen ledger (setContent) each time the screen changes; read by the
+    // back-source gate above. Plain array — same volatile publish semantics the ledger uses.
+    private val settingsVisible = booleanArrayOf(false)
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
@@ -191,10 +221,13 @@ class MainActivity : ComponentActivity() {
         // release into the same plain fade. installSplashScreen BEFORE super.onCreate.
         val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        // #17 rework: the POST_NOTIFICATIONS ask is DEFERRED until the intro overlay is gone
+        // (see the gate below) — on a fresh install it used to pop OVER the film, media3
+        // pauses on focus loss, the first frame never arrives, and the wearer stands at the
+        // icon for the whole budget. The ask still happens — one heartbeat after the show.
+        val wantNotifPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
-        ) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         parseDeepLink(intent)
         // Hold ONLY show-shaped launches (same question the gate asks, answered early with what
         // onCreate already knows; the gate's own verdict arrives with the settings read).
@@ -241,6 +274,26 @@ class MainActivity : ComponentActivity() {
                 val gatewayLabel by WearApp.Graph.gatewayLabel.collectAsState()
 
                 var screen by remember { mutableStateOf(Screen.Chat) }
+                // GEAR MEANS THE ROOT (owner 2026-11-11): a manually-opened Settings lands on the
+                // hub, never on a forced sub-page — the pairing takeover may still drive the page
+                // when IT opened the screen. Reset whenever the wearer leaves Settings.
+                var settingsManual by remember { mutableStateOf(false) }
+                // BACK UNWINDS ONE SETTINGS LEVEL (owner 2026-11-11: "hw back button should back
+                // out from all sub-setting and sub-sub settings screens until you get back to
+                // chat"): SettingsScreen reports whether it has anything to pop; while it does,
+                // the ring handler below disables and SettingsScreen's own BackHandler (composed
+                // inside the screen) wins the dispatcher.
+                val settingsCanUnwind = remember { mutableStateOf(false) }
+                LaunchedEffect(screen) {
+                    // #24 FINAL WITNESS: "settings committed but nothing happened" needs the
+                    // screen ledger, not just the commit line — log every navigation with the
+                    // manual flag as it stood at that instant.
+                    android.util.Log.i("HermesWear", "screen=$screen manual=$settingsManual")
+                    if (screen != Screen.Settings) settingsManual = false
+                    // Back law (PR #30): feed the activity-level source gate — synthesized (swipe)
+                    // backs are swallowed only while a settings surface owns the screen.
+                    settingsVisible[0] = screen == Screen.Settings
+                }
                 // FIRST-RUN / NEEDS_AUTH PAIR GATE (SPEC §4, "tailnet only, always"): an empty
                 // registry or any engine edge into NEEDS_AUTH routes the wrist to Settings —
                 // whose own collector lands the Pair page — instead of a chat with nothing to
@@ -249,8 +302,24 @@ class MainActivity : ComponentActivity() {
                 val pairNow by WearApp.Graph.pairRequested.collectAsState()
                 var pairTookOver by remember { mutableStateOf(false) }
                 LaunchedEffect(pairNow) {
-                    if (pairNow) { screen = Screen.Settings; pairTookOver = true }
-                    else if (pairTookOver) { screen = Screen.Chat; pairTookOver = false }
+                    // #24 TRACE: name every takeover/hand-back so the log answers "who stole
+                    // my screen" outright (the dialog punch after lane commits).
+                    android.util.Log.i("HermesWear", "pairNow=$pairNow tookOver=$pairTookOver manual=$settingsManual")
+                    if (pairNow) {
+                        // Take over only for people who didn't open Settings themselves; a
+                        // manual visitor's own Pair row shows the gate (the page collector
+                        // renders it whenever pairNow — no hijack needed).
+                        if (!settingsManual) { screen = Screen.Settings; pairTookOver = true }
+                    } else if (pairTookOver) {
+                        // GEAR FREEZE (#21, 2026-11-11): the hand-back must never yank a
+                        // manual visitor to Chat. A probe blip (401 during enable-time
+                        // re-pin, a lane timeout) used to flip pairNow up/down under the
+                        // wearer's finger and snap Settings shut a beat after the gear
+                        // lane committed — trace proof: `dial lane=settings` 6/6, screen
+                        // back to Chat on the misses.
+                        if (screen == Screen.Settings && !settingsManual) screen = Screen.Chat
+                        pairTookOver = false
+                    }
                 }
                 var composing by remember { mutableStateOf(false) }
                 var draft by remember { mutableStateOf("") }
@@ -408,6 +477,12 @@ class MainActivity : ComponentActivity() {
                 val slash by settings.commandUsage.collectAsState()
                 val catalogJson by settings.slashCatalogJson.collectAsState()
                 var commandsOpen by remember { mutableStateOf(false) }
+                // Stale-lift guard (#24): the pointer UP that ends the dial commit lands on the
+                // scrim of the sheet the lane JUST opened and dismisses it inside the first
+                // ~50 ms — the "commands opened nothing" flash. Sheets ignore dismissal for
+                // 350 ms after they appear. (remembered holder: survives recomposition, composes
+                // nothing — the guard must never itself trigger a redraw.)
+                val sheetsOpenedAt = remember { longArrayOf(0L) }
                 var slashPrefill by remember { mutableStateOf<String?>(null) }
                 // Dev hook `-e commands 1`: open the SLASH OVERLAY without a dial drag to 6:00 —
                 // same capture-rig reason as dial_preview/model_picker (a synthetic release is
@@ -480,6 +555,7 @@ class MainActivity : ComponentActivity() {
                             "sessions" -> Screen.Sessions
                             else -> Screen.Chat
                         }
+                        if (screen == Screen.Settings) settingsManual = true
                         WearApp.Graph.devScreen.value = null
                     }
                 }
@@ -537,10 +613,13 @@ class MainActivity : ComponentActivity() {
                 )
                 fun openCommands(prefill: String?) {
                     slashPrefill = prefill
+                    sheetsOpenedAt[0] = android.os.SystemClock.elapsedRealtime()
                     commandsOpen = true
                     uiScope.launch { settings.refreshSlashCatalog(profile) }
                 }
                 fun runCommand(e: CommandEntry) {
+                    // #24 FORENSICS: name every executed entry + its age since the sheet opened.
+                    Log.i("HermesWear", "runCommand /${e.name} at +${android.os.SystemClock.elapsedRealtime() - sheetsOpenedAt[0]}ms")
                     uiScope.launch { settings.recordCommand(e.name) }
                     when (e.honored) {
                         CommandKind.Steer -> {
@@ -564,7 +643,7 @@ class MainActivity : ComponentActivity() {
                                 "sessions" -> screen = Screen.Sessions
                                 "chats" -> screen = Screen.Chats
                                 "agents" -> { showAgents = true; uiScope.launch { agents.refresh() } }
-                                "settings" -> screen = Screen.Settings
+                                "settings" -> { screen = Screen.Settings; settingsManual = true }
                                 "new" -> { session.createChat(); screen = Screen.Chat }
                                 else -> session.ask(e.invocation)
                             }
@@ -587,6 +666,16 @@ class MainActivity : ComponentActivity() {
                 // Settings ▸ Interface, all of them lands here. Lanes the branch-2 voice work owns
                 // say so plainly instead of silently doing nothing.
                 fun handleLane(lane: Lane) {
+                    // LET-GO-ON-THE-WORD-YOU-SEE = YOU GET IT (owner #21/#23/#24 saga):
+                    // every dialog the dial can sit behind must be cleared BEFORE the lane
+                    // lands, or the lane commits faithfully into a hidden Z-order — the
+                    // owner's "sessions took me to agents" (agents sheet still up) and
+                    // "settings didn't work" (slash overlay still up) were both exactly this.
+                    showAgents = false; showModels = false; approvalsOpen = false
+                    commandsOpen = false; promptSheet = null; manageSheet = null
+                    // Stamp AFTER the sweep: whatever the lane opens is "young" and may not be
+                    // dismissed by this gesture's own lifting finger.
+                    sheetsOpenedAt[0] = android.os.SystemClock.elapsedRealtime()
                     when (lane) {
                         Lane.Keyboard -> {
                             // The drag-up that already shipped, now slot 0 of the dial.
@@ -596,7 +685,7 @@ class MainActivity : ComponentActivity() {
                         Lane.Mute -> speak.setVoiceEnabled(!voiceOut)
                         // ⚙ 3:00 — the owner's "settings is a little tough to get to": one drag
                         // straight to Settings (record_hi lives on as a remap lane, §12.1).
-                        Lane.Settings -> screen = Screen.Settings
+                        Lane.Settings -> { screen = Screen.Settings; settingsManual = true }
                         Lane.RecordHi -> sttStatus.value = "record→pc STT: branch 2 (§13.4)"
                         // 🧠 the model lane (owner: notes nobody used → "make that the model
                         // selector"). Always lands on the chat first: the pick is per-chat.
@@ -656,10 +745,32 @@ class MainActivity : ComponentActivity() {
                         choice = mode,
                         deepLink = deepLink.value != null, // notification/tile tap (§M5)
                         fromLauncher = fromLauncher,
+                        // #17 rework: an empty registry (fresh install) means the Pair wizard
+                        // is about to own the screen — a film behind a wizard is an icon
+                        // marinate. Setup launches answer setup; the film waits for launch 2.
+                        needsPairing = WearApp.Graph.pairRequested.value,
                     ).also {
                         WearApp.Graph.launchHold?.gate = it
                         if (it != SplashIntro.Gate.PlayVideo && it != SplashIntro.Gate.PlayStatic) {
                             Log.i(TAG, "intro skipped: $it")
+                        }
+                        // THE DEFERRED ASK (#17 rework): the notification dialog waits out the
+                        // show — every overlay exit (tap, end, cap, failure) releases the hold,
+                        // and the focus-hungry dialog lands the moment the film no longer needs
+                        // the window. Non-show launches ask immediately, exactly as before.
+                        if (wantNotifPermission) {
+                            if (it == SplashIntro.Gate.PlayVideo || it == SplashIntro.Gate.PlayStatic) {
+                                launch {   // the LaunchedEffect's own scope — dies with the composition
+                                    val h = WearApp.Graph.launchHold
+                                    while (h != null && h.holds(android.os.SystemClock.elapsedRealtime())) {
+                                        delay(120)
+                                    }
+                                    delay(260)   // let the fade finish; the dialog is not the curtain's sequel
+                                    notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            } else {
+                                notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
                         }
                     }
                 }
@@ -678,6 +789,30 @@ class MainActivity : ComponentActivity() {
                     introSource = introSource,
                 ) {
                     VoiceHost(session, speak)
+                    // SWIPE-ADVANCE (owner 2026-11-10: "i also used to be able to hw back OR
+                    // SWIPE between chat, sessions, agents" — batch 6 gave the ring a back
+                    // button leg but the forward swipe got lost). A horizontal drag leftward
+                    // anywhere in the body advances the SAME ring physical back walks; a
+                    // rightward drag is yielded untouched — that is the edge-back gesture's
+                    // job and stealing it would break "just get me back to the chat".
+                    SwipeForward(onForward = {
+                        // DIAL/SLICE RACE (trace 2026-11-11 ~14:11: every fast radial flick to
+                        // an east wedge also carried >=14 px of horizontal travel inside 220 ms,
+                        // so this detector CLAIMED the dial's own release and the ring
+                        // overwrote the lane in the same frame — Settings opened as Sessions,
+                        // 'sometimes' was just the slow drags). A release that committed a dial
+                        // lane is a dial gesture, not a slice: the ring stays out of it.
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - dialCommitAt.get() < 400L) return@SwipeForward
+                        when (BackRing.action(screen)) {
+                            BackRing.Action.ToSessions -> screen = Screen.Sessions
+                            BackRing.Action.ToAgents -> {
+                                showAgents = true
+                                uiScope.launch { agents.refresh() }
+                            }
+                            BackRing.Action.ToChat -> screen = Screen.Chat
+                        }
+                    }) {
                     when (screen) {
                         Screen.Chat -> ChatBody(
                             state = state, voiceOut = voiceOut, voiceStatus = voiceStatus,
@@ -811,7 +946,8 @@ class MainActivity : ComponentActivity() {
                                 onVoiceStop = { endListening() },
                                 onPick = { e -> runCommand(e) },
                                 onPrompt = { t -> commandsOpen = false; submitMaybeSlash(t) },
-                                onDismiss = { commandsOpen = false },
+                                onDismiss = { if (!staleSheetLift(sheetsOpenedAt)) commandsOpen = false },
+                                guard = Modifier.staleGestureGuard(sheetsOpenedAt),
                             ),
                         )
                         Screen.Chats -> ExitOnSwipeBack(onBack = { screen = Screen.Chat }) {
@@ -822,7 +958,7 @@ class MainActivity : ComponentActivity() {
                                 onOpen = openChatAndBack,
                                 onCreate = { session.createChat(); screen = Screen.Chat },
                                 onRename = { id, label -> session.renameChat(id, label) },
-                                onOpenSettings = { screen = Screen.Settings },
+                                onOpenSettings = { screen = Screen.Settings; settingsManual = true },
                             )
                         }
                         Screen.Sessions -> ExitOnSwipeBack(onBack = { screen = Screen.Chat }) {
@@ -867,9 +1003,18 @@ class MainActivity : ComponentActivity() {
                                 onManage = { manageSheet = it },
                             )
                         }
-                        Screen.Settings -> ExitOnSwipeBack(onBack = { screen = Screen.Chat }) {
-                            SettingsScreen(context = context, settings = settings, speak = speak)
+                        Screen.Settings -> {
+                            // NO EDGE-SWIPE EXIT HERE (owner 2026-11-11, v0.10.2: "too easy to
+                            // accidentally click something that takes you back to the chat —
+                            // ONLY the hardware back should back out of settings/sub/sub-sub";
+                            // the dial-release near the edge could also bounce a just-opened
+                            // Settings, which read as 'settings doesn't open'). Chats/Sessions
+                            // keep ExitOnSwipeBack: those lists have no internal nav to confuse.
+                            SettingsScreen(context = context, settings = settings, speak = speak,
+                                openAtRoot = settingsManual,
+                                onUnwindChanged = { settingsCanUnwind.value = it })
                         }
+                    }
                     }
                 }
 
@@ -940,9 +1085,13 @@ class MainActivity : ComponentActivity() {
                 // THE RING (owner batch 6: *"chat to sessions to agents, then back to chat again —
                 // the app shouldn't really quit unless I hit the home button"*). With nothing open,
                 // physical back walks Chat → Sessions → Agents → Chat; the app never finishes from
-                // here (Chats/Settings rejoin at Chat). Composed last so it outranks the screens'
-                // own handlers; edge-swipe keeps its return-to-Chat meaning untouched.
-                androidx.activity.compose.BackHandler(enabled = !overlayOpen) {
+                // here (Chats/Settings rejoin at Chat). v0.10.1: while Settings has pages to pop
+                // (sub- or sub-sub-screen, enrollment open) the ring STANDS DOWN and Settings'
+                // own BackHandler unwinds exactly one level — sub → sub-parent → hub → chat —
+                // then the ring's Settings→Chat leg takes over. Edge-swipe keeps its
+                // return-to-Chat meaning untouched.
+                androidx.activity.compose.BackHandler(enabled = !overlayOpen &&
+                    !(screen == Screen.Settings && settingsCanUnwind.value)) {
                     when (BackRing.action(screen)) {
                         BackRing.Action.ToSessions -> screen = Screen.Sessions
                         BackRing.Action.ToAgents -> {
@@ -990,7 +1139,8 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        onDismiss = { showAgents = false; screen = Screen.Chat },
+                        onDismiss = { if (!staleSheetLift(sheetsOpenedAt)) { showAgents = false; screen = Screen.Chat } },
+                        modifier = Modifier.staleGestureGuard(sheetsOpenedAt),
                     )
                 }
                 if (showModels) {
@@ -1014,7 +1164,8 @@ class MainActivity : ComponentActivity() {
                                 ).show()
                             }
                         },
-                        onDismiss = { showModels = false; screen = Screen.Chat },
+                        onDismiss = { if (!staleSheetLift(sheetsOpenedAt)) { showModels = false; screen = Screen.Chat } },
+                        modifier = Modifier.staleGestureGuard(sheetsOpenedAt),
                     )
                 }
                 if (approvalsOpen) {
@@ -1034,12 +1185,14 @@ class MainActivity : ComponentActivity() {
                                 ).show()
                             }
                         },
-                        onDismiss = { approvalsOpen = false; screen = Screen.Chat },
+                        onDismiss = { if (!staleSheetLift(sheetsOpenedAt)) { approvalsOpen = false; screen = Screen.Chat } },
+                        modifier = Modifier.staleGestureGuard(sheetsOpenedAt),
                     )
                 }
                 promptSheet?.let { msg ->
                     PromptActionSheet(
                         preview = msg.text,
+                        modifier = Modifier.staleGestureGuard(sheetsOpenedAt),
                         onEdit = {
                             promptSheet = null
                             editor = EditorReq(text = msg.text, original = msg.text, hint = "✎ edit & resend", editOf = msg.id)
@@ -1160,6 +1313,60 @@ private fun ExitOnSwipeBack(onBack: () -> Unit, content: @Composable () -> Unit)
             content()
         }
     }
+}
+
+/** Forward leg of the ring under a FINGER (owner 2026-11-10): a horizontal drag leftward past
+ *  [slop] anywhere in the body calls [onForward] once on release — and so does a LEFTWARD
+ *  FLING that never travels far (owner 2026-11-10, real finger on real glass: short thumb
+ *  flicks fell under the displacement threshold and the ring never advanced; injected
+ *  full-screen swipes had masked it). A rightward drag CANCELLATES
+ *  early so the system edge-back keeps its gesture. Vertical lists are untouched — a scrolling
+ *  child consumes the stream and this detector bows out with it. Pure gesture, no state: the
+ *  where-to logic stays in BackRing (unit-tested) beside the physical-back handler. */
+private val dialCommitAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+@Composable
+private fun SwipeForward(onForward: () -> Unit, content: @Composable () -> Unit) {
+    val slop = with(LocalDensity.current) { 40.dp.toPx() }
+    val flickSlop = with(LocalDensity.current) { 14.dp.toPx() }
+    val systemEdge = with(LocalDensity.current) { 24.dp.toPx() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(slop) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                    val nearLeftEdge = down.position.x < systemEdge
+                    var taken = false
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val ch = ev.changes.last()
+                        // displacement from the DOWN POINT, not accumulated deltas:
+                        // a parent scroller that consumes vertical (real thumbs arc)
+                        // zeroes the per-event pan, and curved flicks wobble the sum.
+                        val dx = ch.position.x - down.position.x
+                        val elapsed = ch.uptimeMillis - down.uptimeMillis
+                        if (!taken) {
+                            // MIRROR-IMAGE LAW (owner 2026-11-10 ~22:2x: "both
+                            // directions advance, back only via the ring"): EITHER
+                            // horizontal direction, far enough (slow drag) or
+                            // far+fast (thumb flick, 220 ms window), advances the
+                            // ring one step. Only yield: a rightward flick begun in
+                            // the 24 dp system-edge strip stays the OS back gesture.
+                            val flick = dx <= -flickSlop || dx >= flickSlop
+                            val drag = dx <= -slop || dx >= slop
+                            val edgeBack = nearLeftEdge && dx >= flickSlop
+                            if (!edgeBack && (drag || (flick && elapsed <= 220L))) {
+                                taken = true
+                            }
+                        }
+                        if (taken) ev.changes.forEach { it.consume() }
+                        if (ev.changes.none { it.pressed }) break
+                    }
+                    if (taken) onForward()
+                }
+            },
+    ) { content() }
 }
 
 @Composable
@@ -1496,6 +1703,7 @@ private fun ChatBody(
                 onPick = commands.onPick,
                 onPrompt = commands.onPrompt,
                 onDismiss = commands.onDismiss,
+                modifier = commands.guard,
             )
         }
     }
@@ -1510,6 +1718,7 @@ private data class DialCommands(
     val open: Boolean,
     val state: CommandOverlayState,
     val prefill: String?,
+    val guard: Modifier = Modifier,  // #24 stale-lift guard (built from sheetsOpenedAt)
     val voiceOn: Boolean,
     val onVoiceStart: () -> Unit,
     val onVoiceStop: () -> Unit,
@@ -1674,6 +1883,10 @@ private fun OrbCluster(
         },
         onDialEnd = { _, _ ->
             armed = false; activeSlot = -1; risen = false; spinPhase = 0f
+            // Stamp the commit BEFORE dispatch so the sibling swipe detector (see the
+            // dial/slice race gate at the SwipeForward call site) can tell this gesture's
+            // release apart from a deliberate ring slice.
+            dialCommitAt.set(android.os.SystemClock.elapsedRealtime())
             if (volumeMode) {
                 // The double slider commits its level — the mute toggle is consumed by the dwell.
                 volumeMode = false
@@ -1689,6 +1902,10 @@ private fun OrbCluster(
                         Log.d("HermesWear", "dial lane=${lane.id} slot=$slot spin=${spin.spinning}")
                         onDial(lane)
                     }
+                } else {
+                    // No-lit-slot release: the gear that does nothing and says nothing.
+                    // (owner 2026-11-11 gear freeze: silence was the disease, not just the misfire)
+                    Log.d("HermesWear", "dial release: no lit slot (spinning=${spin.spinning})")
                 }
             }
             spinEngaged = false
@@ -1917,3 +2134,15 @@ private fun HermesScaffold(
         }
     }
 }
+
+/**
+ * THE STALE-LIFT RULE (#24, owner saga 2026-11-11): the same finger that COMMITTED a dial lane
+ * keeps traveling after release and its motion stream touches the scrim of the sheet the lane
+ * just opened — dismissOnClickOutside treats that ghost as a tap-outside, so commands flashed
+ * and the agents/model/approval sheets kicked `screen = Chat` behind the owner's back.
+ * A sheet ignores dismissal for 350 ms after its opening stamp; a human's real "get me out of
+ * here" tap always takes longer than that. The stamp is a longArrayOf holder (remembered,
+ * never composed) so guarding costs zero recompositions.
+ */
+internal fun staleSheetLift(sheetsOpenedAtMs: LongArray): Boolean =
+    android.os.SystemClock.elapsedRealtime() - sheetsOpenedAtMs[0] < 350L

@@ -35,18 +35,26 @@ MODEL_REPO = "handy-computer/parakeet-unified-en-0.6b-gguf"
 # One engine (transcribe.cpp), every official quant selectable (owner ruling
 # 2026-11-09): the vendor repo publishes six; sizes are the repo's own bytes.
 VARIANTS = {
+    # Every quant is sha-pinned (catalog review round 2, Nous #151546): the
+    # values below are the HF LFS oids fetched from the model repo's API tree
+    # on 2026-11-11 — identical to the day-one q8 pin, which re-verified exact.
     "q4_k_m": {"file": "parakeet-unified-en-0.6b-Q4_K_M.gguf", "bytes": 477_274_496,
+               "sha256": "a8bf3de2b393bd14ead5a858c3748d5e3b07a20fdeabdd3b498fba4f463fa929",
                "label": "Q4_K_M — smallest, fastest first-token; slightly more mishears"},
     "q5_k_m": {"file": "parakeet-unified-en-0.6b-Q5_K_M.gguf", "bytes": 540_795_264,
+               "sha256": "f9def6f9b4e83ab7d006df3e1b676dfa1f973a3b6da232a9c99fcaa66bcd2836",
                "label": "Q5_K_M — near-Q8 accuracy at ~74% the size"},
     "q6_k":   {"file": "parakeet-unified-en-0.6b-Q6_K.gguf", "bytes": 602_191_232,
+               "sha256": "912c42ec3fd1afa31b7eda45684577feadf413249ca767fa912a89c4810e38d0",
                "label": "Q6_K — visually-indistinguishable from Q8"},
     "q8_0":   {"file": "parakeet-unified-en-0.6b-Q8_0.gguf", "bytes": 731_357_568,
                "sha256": "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
                "label": "Q8_0 — the shipped default, checksum-pinned since day one"},
     "f16":    {"file": "parakeet-unified-en-0.6b-F16.gguf", "bytes": 1_239_114_240,
+               "sha256": "4a284b229bff9dc66aa00666fdcc2419c0f82a5adb5a36f7a48a4e0713c35492",
                "label": "F16 — lossless half-precision"},
     "f32":    {"file": "parakeet-unified-en-0.6b-F32.gguf", "bytes": 2_473_323_520,
+               "sha256": "81d3a8c7676324a4dae977dac0f5900dc1468755fdf3b5369261bb759f17fdf3",
                "label": "F32 — full reference weights (disk-cheap boxes need not apply)"},
 }
 DEFAULT_VARIANT = "q8_0"
@@ -266,7 +274,8 @@ def _run() -> None:
         if not (venv / "bin" / "python").is_file():
             _set("bindings", "creating private venv + transcribe bindings")
             subprocess.run([sys.executable, "-m", "venv", str(venv)],
-                           check=True, capture_output=True, timeout=300)
+                           check=True, capture_output=True, timeout=300,
+                           env=_min_env())
             _pip(venv, ["install", "-q", str(src / "bindings" / "python")])
 
         if not model.is_file() or not _verify(model):
@@ -288,6 +297,23 @@ def _run() -> None:
         _proc = None
 
 
+def _min_env(extra: dict | None = None) -> dict:
+    """Catalog review law (Nous #151546, 2026-11-10): third-party build/setup
+    code must NOT run with the gateway's inherited environment — every provider
+    key would be in reach of a setup.py. Allowlist only what the chain reads:
+    PATH/HOME/LANG/TMPDIR/proxies, plus CMAKE_BUILD_PARALLEL_LEVEL; GIT_TERMINAL_PROMPT=0
+    so a credential prompt fails fast instead of hanging a build worker."""
+    env = {k: v for k, v in os.environ.items()
+           if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP",
+                    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "XDG_CACHE_HOME",
+                    "http_proxy", "https_proxy", "no_proxy")}
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", str(os.cpu_count() or 4))
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _checkout(src: Path) -> None:
     src.mkdir(parents=True, exist_ok=True)
     _run_proc(["git", "init", "-q", str(src)], "clone")
@@ -296,7 +322,8 @@ def _checkout(src: Path) -> None:
               "clone")
     _run_proc(["git", "-C", str(src), "checkout", "-q", "FETCH_HEAD"], "clone")
     head = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"],
-                          capture_output=True, text=True, timeout=10).stdout.strip()
+                          capture_output=True, text=True, timeout=10,
+                          env=_min_env()).stdout.strip()
     if head != COMMIT:
         raise RuntimeError(f"pinned checkout drifted: {head[:12]} != {COMMIT[:12]}")
 
@@ -316,7 +343,7 @@ def _pip(venv: Path, args: list) -> None:
 def _run_proc(argv: list, phase: str) -> None:
     global _proc
     _proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True)
+                             text=True, env=_min_env())
     out = _proc.communicate(timeout=BUILD_TIMEOUT)[0] or ""
     if _proc.returncode != 0:
         raise RuntimeError(f"{phase} failed ({argv[0]} exit {_proc.returncode}): "

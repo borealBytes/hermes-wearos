@@ -485,6 +485,19 @@ byte-identical to `BottomLayout.REF`, so dial geometry is unit-testable against 
 
 ### 12.1 The dial (D1–D9) — `domain/OrbDial.kt` + `ui/OrbDialOverlay.kt`
 
+> **AMENDMENT 2026-11-11 (v0.10.11) — EIGHT 45° wedges restored; supersedes the 9×40° arrangement
+> below (kept for the record).** The #24 lane-landing saga + the owner's live gauntlet ("this is 8
+> ways… we have 9 ways… it used to work") proved the learned clock model is the contract: two
+> below-horizon wedges and a 12.5 % narrower sector turned the ring into a miss generator.
+> New default map: keyboard 12:00 · mute 1:30 · settings 3:00 · commands 4:30 · model 6:00
+> (rise-only, dead center) · sessions 7:30 · agents 9:00 · approvals 10:30. **Chats leaves the
+> default ring** (owner: "what the hell do I have chats for") — every lane incl. chats remains
+> remappable in Settings ▸ Orb. A 9-slot saved map migrates: chats is dropped, the list compacts,
+> free slots take the new defaults (`OrbDial.decode`). Rise arc moves to 112°…248° with the wedge
+> geometry. Same amendment ships the settings back law: the system bottom-swipe no longer ejects
+> settings pages (synthesized BACK keys are swallowed while settings owns the screen; hardware
+> back still pages up — owner: "the only way to exit it should be the hardware back button").
+
 Nine 40° sectors, default map (every slot remappable in Settings ▸ Orb). Keyboard is PINNED to
 12:00 by owner rule (2026-10-29: *"that allows for fast access to the most commonly used option"*) —
 slot 0 is always straight up no matter how the ring is remapped or resized:
@@ -1904,6 +1917,79 @@ time-scale: pitch follows at extremes — WSOLA polish tracked in the amendment 
   Demo-machine consequence: this box's desktop app has the fix; a clean `hermes update`
   reverts the renderer to vanilla behavior until the core PR merges — reapply from the
   branch or rebuild before filming.
+- **2026-11-10 (owner ruling, §19.5 — enrollment moves to the wrist)** — "we need a
+  screen": the gateway voice-out page gains ➕ NEW VOICE under the voices list (shown
+  even when the list is empty). One scripted take, not three: name → read the gateway's
+  OWN prompt line (served as `prompt` in the /voice/cards snapshot — the same string
+  create_card stores server-side, so the transcript auto-fill can never drift) → live
+  mic meter + elapsed (proof of life, never a bare spinner) → ▶ hear-it-back → ↻ retry
+  or ✓ accept. ONE take is enough because the wearer judges the clip they just heard
+  and the encoder re-uses the best window; three takes would only triple the round
+  glass's wait. 3 s floor is pre-checked on the watch and PROVEN again gateway-side
+  (test_voice_api pins the snapshot prompt + the auto-fill law). PCM16@16k mono, the
+  lane's canonical rate; the 44-byte RIFF wrapper is JVM-tested (CodecMuxers.wav).
+
+- **2026-11-11 — ONE SHIPPED VOICE (owner ruling, verbatim: "remember we only
+  ship clay-synth"):** the product ships a single voice — the founder's
+  clay-synth — everywhere (docs, demos, PR copy, screenshots). Multi-voice is
+  a CAPABILITY (enrollment from wrist and pane, per-agent picks, Parakeet
+  transcription at creation), never a multi-voice catalogue marketing claim.
+  Enrollment proven live on gateway + pane + watch the same hour.
+
+- **2026-11-11 — CHUNK MODE: paragraph by default (owner ruling, verbatim:
+  "sentence lags too much between them and voice changes too much... let's
+  check paragraph by default"):** voice-out chunking is a gateway-canonical
+  pref `chunk: sentence | paragraph` (default **paragraph**, global section,
+  monotonic rev, offline replay like every other pref). One paragraph per
+  engine draw = one cache entry, steadier prosody, fewer audible boundaries;
+  a paragraph beyond `_PARA_CAP` (900) chars sentence-splits so no single draw
+  pins the engine (the #7 latency promise, kept honest); text without
+  blank-line breaks IS one paragraph and follows the same cap. `voiceout.
+  _sentences(text, mode=None)` falls back to the CONFIGURED mode (not the
+  constant) so every caller honors the pane; the watch lane is unchanged (it
+  just plays what the lane streams). Pane Voice-out card carries a
+  `sentence | paragraph` segmented toggle beside karaoke; dashboard
+  `POST /voice {action:"chunk_mode", value}`; `GET /voice/prefs` reports
+  `chunk`. `tests/test_chunk_mode.py` pins default/grouping/cap/refusal/
+  round-trip; the issue #7 sentence tests now pin their mode explicitly and a
+  latent async-audition race in them was fixed the same pass (the warm thread
+  could land a draw after the call-count snapshot — `_drain_audition()`).
+- **2026-11-11 — v0.3.5 THE PLUGIN SEEDS ITS OWN TTS DEFAULT (owner: *"can the plugin
+  make wearkit the text-to-speech default, or at least get it in the dropdown?"*).**
+  Core's provider-option builder guarantees a profile's ACTIVE provider name is
+  selectable even in the per-profile schema slice (`hermes_cli/web_server_config.py`
+  rule 3 — the reason it "worked yesterday": the value was active then; the config
+  wipe removed it and the runtime registry slice only reaches the GLOBAL schema). So
+  registration now writes `tts.provider: wearkit-gateway` via `hermes config set`
+  (rule 11, same pattern as `rotate_agent_key`) for any profile that loads the plugin,
+  ONLY when that profile's config carries no explicit `tts.provider` — an explicit
+  pick (edge's or ours) is never steamrolled. Profiles whose edge value was core's
+  own seed default (wear/weardev) were explicitly re-ruled by the owner today; the
+  guard stays for genuine choices. The per-profile schema slice dropping runtime
+  plugin providers remains a CORE bug — upstream PR separate from the catalog PR per
+  contest law.
+- **2026-11-11 — SHIP LAW AMENDED (owner, same day as §19.4 v0.10.4):** the shipping
+  voice set is now TWO owner-licensed cards — `clay-synth` and `ricky-tpb` (fresh
+  pane-record, card_id ricky-f18cbd6c, wav hash-checked in the card store). bubbles,
+  politician, cartman remain owner TEST artifacts, never named in demos/README.
+  Seed-pack v2 cuts exactly these two.
+- **2026-11-11 — v0.10.4 SPLASH REWORK (#17, owner cold-start spec: *"a second or two
+  of the icon, then go into video right away while the app loads; clicking hops you
+  in"*).** Reproduced on the AVD: (a) first launch after data-wipe pops POST_NOTIFICATIONS
+  over the film → media3 pauses on focus loss → no frame for the whole 12 s budget →
+  icon marinate; (b) fresh installs route to the Pair wizard BEHIND the film, so the
+  hand-off target never composes. Three gates, all pure (`SplashIntro`):
+  `Gate.Onboarding` — a launch whose registry is empty skips the film (setup launches
+  answer setup; the film is launch 2's reward); the deferred ask — on show-shaped
+  launches the permission dialog waits for the overlay's release (every exit path
+  clears the hold) instead of eating the player's focus; `OWNER_ICON_CAP_MS = 3000` —
+  the system splash may now hold the icon at most a second or two past the gate, then
+  fades onto whatever the app surface shows (moving film on the happy path — the #30
+  reveal rule still wins the race at ~2.2 s; poster or chat on a starved one). The
+  12–15 s marinate is structurally gone. `SplashIntroTest` pins all three.
+
+
+
 ## Appendix A — Landed slices (build log, newest first)
 
 -- **Batch 7 — the tunnel IS the transport, agents key themselves, A/V plays on the wrist
@@ -2395,3 +2481,130 @@ field in voiceout.yaml (blank = follow the single Voice-out card — no new glob
 selector was needed; the Voice-out card IS the global default, per the owner). An
 "Enable all" box bulk-toggles every profile through the same `/enable` verb.
 Pref schema unchanged; watch replays keep higher-rev-wins semantics.
+
+#### (o) 2026-11-10 — the enable law reaches the WATCH; the ring gains a swipe leg (owner: "it should only show me the active enabled")
+
+Two provable halves of one ruling, both hardware-driven same evening:
+
+1. **Switcher = grants.** The owner's fresh-install Agents dialog listed all 26 gateway
+   profiles — useless and a lie (unchecked agents 401 on every ask anyway). watchkit
+   `GET /agents` now filters its profile scan through the plugin's grant map
+   (`<gateway-home>/plugin-data/wearos/pairing.json`, mtime-hot-reload, `pairing_store`
+   config pin — HERMES_HOME deliberately NOT consulted, watchkit may launch from any
+   profile's shell). Store absent (standalone watchkit / pre-pairing) ⇒ full scan.
+   Since (n), grants ARE the pane's checkboxes, so the watch now shows exactly what
+   the pane ticks, within one poll of the click. This supersedes the 2026-10
+   walkthrough line "dialog lists profiles … + every profiles/<name>/ with a
+   config.yaml".
+2. **Forward swipe restored.** Batch 6 replaced the pager with the BackRing
+   (physical back walks Chat→Sessions→Agents→Chat) but left the FINGER only a
+   backward edge-swipe — the owner experienced the Agents leg as "gone".
+   `SwipeForward` (MainActivity) wraps the screen switch: a leftward horizontal drag
+   past 56 dp advances the same `BackRing.action(screen)` mapping the physical back
+   uses; a rightward drag cancels early so edge-back keeps its gesture; vertical
+   scrolling bows out on child consumption. One mapping, two input paths — no new
+   destination, the Agents overlay stays the dialog it became in batch 6.
+- **(o) addendum, same night — no-flash enable.** With the pane overlay deployed the
+  box still jumped back: the click HAD landed (grants proved it — the watch showed
+  the agent), but serve-stale + background fan-out converges the snapshot only in
+  seconds, and the pane refetches instantly. `refresh_inventory_row(profile)` now
+  re-reads the MUTATED profile's row synchronously (one CLI) and splices/appends it
+  into the cache before `/enable` returns; the fan-out invalidation still runs
+  behind. Locked by `test_enable_row_is_true_in_the_very_next_status`. (Electron
+  note: the published pane half refreshes on INSTALL events — after a manual cp of
+  the half, the desktop app must actually restart; a tab reopen reuses the loaded
+  module. This is why the owner's 'flashes' persisted through two deploys.)
+- **(o) addendum 2, same hour — the body-key law.** The flashes' true culprit was
+  never the cache: desktop.log showed every owner click 403ing
+  `profile_scope_mismatch`. Core's dashboard native proxy
+  (`dashboard_auth/native_http._own_profile`) rejects ANY JSON body whose
+  `profile` key names a profile other than the session's scope — and a pane
+  that manages OTHER agents from the default session always trips it. LAW:
+  cross-agent bodies of this plugin's API key the target as `agent`
+  (`/enable`, `/grants`, `/alerts`; `profile` stays accepted for direct-curl
+  back-compat, never the documented spelling; `/devices/revoke` is `name`,
+  `/voice` is `for`). Pane error path fixed in the same pass (act() surfaces
+  failures — buttons never silent) and the `wearos.bak-0.2.0` duplicate-id
+  loader leftover removed. Locked by
+  `test_cross_agent_bodies_key_the_target_as_agent`.
+
+- **2026-11-10 (catalog review round 3, Nous #151546 @ pin 628f28a2) — the
+  pending pairing code is a SECRET until a human types it.** Pairing is public
+  and first-caller-wins, so any gateway-side echo of a pending code lets the
+  knock caller arrange its own approval (and walk with tailnet key + API key).
+  `pending_list()` now carries `pair_id/label/profile/state/seconds_left` —
+  never the code; the code exists only on the watch's screen and in the
+  human-typed claim. Engine-internal `state_of_code()` serves surfaces that
+  already hold a typed code (`_await_pickup`). The CLI wizard prints
+  `watch waiting: <label>` and instructs reading the wrist. Locked by
+  `test_pending_surfaces_hide_the_code`. Companion laws from the same review:
+  STT/TTS build chains run on ALLOWLIST env (provider keys never inherited —
+  `test_env_hygiene.py`), and the README names `tailscale funnel` as a MUTATING
+  call and discloses the wrist-unpair key rotation + default-profile restart.
+
+- **v0.10.1 — fresh-person findings, watch side (2026-11-11, owner's physical test).** Four
+  fixes from the owner's brand-new-person pairing pass (the run that also produced plugin
+  0.3.1/0.3.2): (1) **ENABLE⇒LEARN** — `AgentsRepo.refresh()` now auto-runs
+  `refreshAgentKeys()` when any granted-listed agent has no key; an agent enabled on the
+  Wear Kit pane is talkable without visiting Settings ▸ Gateways ▸ Agent keys ▸ ⟳ (the button
+  stays as the manual repair; the server grant law is unchanged — it just gets exercised
+  automatically). (2) **Gateway voice is the default** — the persisted voice-out source now
+  stores "" = never-set, and the resolution doctrine (voice-out invariant, owner ruling): a
+  watch that HAS a private lane boots on GATEWAY voices; system TTS is the fallback, never
+  the default; an explicit Settings pick always outranks. (3) **Gear means the hub** — the ⚙
+  lane (and ⚙ buttons, /settings, dev open) opens Settings at ROOT even while the pair gate
+  is up; only the automatic pairing takeover may land the Pair page. (4) **Back unwinds one
+  level** — the ring's BackHandler stands down while Settings has pages to pop (sub → parent
+  → hub, enrollment first), so the hardware back walks out of sub- and sub-sub-screens and
+  only THEN rejoins the Chat→Sessions→Agents→Chat loop; edge-swipe keeps its straight-to-chat
+  contract. JVM suite + release lint gate the build.
+
+- **v0.3.3 — the checkbox is WATCH PRESENCE (owner ruling 2026-11-11, supersedes the
+  v0.3.2 refusal).** v0.3.2 refused to uncheck the pane's host profile; the owner ruled that
+  wrong: the Wear Kit pane's agent checkbox means "this agent is reachable from the watch"
+  (grant + enablement), never "kill the plugin that hosts this pane". Unchecking the host's
+  own box now REVOKES THE GRANT (the agent leaves the watch) and leaves Wear Kit running to
+  serve the pane and the lane; the full off-switch is the Plugins-page toggle, which names
+  what it does. Re-checking takes the normal path (delegate-enable, re-pin, re-grant). The
+  TTS-provider entry (`wearkit-gateway`) ships in GET /api/config/schema dynamically — a
+  desktop that doesn't show it is serving a schema cached ≤5 min (react-query staleTime),
+  not a dead registration.
+
+- **2026-11-11 — catalog review round 2 (Nous #151546), four rulings.**
+  (1) A plugin must not rewrite a core setting on load: `_ensure_tts_default()`
+  became an explicit `set_tts_default()` invoked ONLY by the pane's "set as agent
+  voice" button (tooltip + note line state the change). (2) The Parakeet
+  aligner/transcriber runner now gets an allowlist env (PATH/HOME/LANG/TMPDIR +
+  TRANSCRIBE_LIBRARY) — provider keys never reach the native library. (3) The
+  enable self-heal (this branch, 2026-11-10) is retired: a never-installed
+  profile receives the EXACT `plugins install` command as the answer (ok=False,
+  verb 'install'); revision drift is REPORTED with `plugins update`; we never
+  run --yes for a human, so a newer catalog pin can never be downgraded by a
+  checkbox. Rationale for the 'Where Agent flashes' fix survives: the pane
+  renders the command inline. (4) Card ids are the only shape a watch may merge
+  (`^[a-z0-9-]{1,64}$`, enforced in merge_prefs AND before any tts_air
+  filesystem path) — keys double as filenames; `../` must not escape the cards
+  dir. Recommended-and-done: sha256 pins for every STT quant and every ungated
+  community voice weight (HF LFS oids, cross-verified against day-one
+  observed-sha256 files), and NeuCodec revision pins (neuphonic a9400213, bezzam
+  port 11873db8) — downloads take `resolve/<rev>`, never floating `main`.
+
+- **2026-11-11 — mid-synth SIGKILL ping-pong (owner: "small clip of really
+  late audio").** Journal proof: `speak-stream synthesis failed: engine failed:
+  worker died mid-request` — the dashboard and the gateway each host a module
+  instance of tts_air; the second one's system-wide reaper SIGKILLed the first
+  one's worker while it was mid-draw (TTS singleton law has no adoption path
+  across processes, and the killed owner's respawn killed back). Fix: the
+  runner now announces `busy`/`idle` in `plugin-data/wearos/tts/worker.state`
+  around every request, and `_reap_stray_workers` DEFERS rather than clips: a
+  marker that claims busy within one SYNTH_TIMEOUT window is never reaped, the
+  spawn guard returns None, and the attempt loop retries (3s sleeps, honest
+  give-up text). A crashed worker's stale busy marker expires on the same
+  window. Test: `test_busy_marker_shields_a_sibling_synth`. (v0.3.8)
+- **2026-11-11 — reaper friendly-fire (v0.3.9).** The same /proc scan SIGKILLed
+  any shell whose command line merely *mentioned* the resident worker's script
+  and flag (two session probes died -9 and briefly masqueraded as OOM).
+  Matching now requires argv[0] to be the venv python itself. The post-restart
+  triple-worker pileup this exposed is self-healing by law: the first new-code
+  spawn reaps every old-code worker (no `worker.state` marker = nothing to
+  protect) and speaks on exactly one.

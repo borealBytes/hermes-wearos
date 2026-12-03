@@ -57,11 +57,17 @@ MODEL_BYTES = 802_658_528                              # HF API truth, 2026-11-0
 MODEL_SHA256 = "PENDING"     # gated: auto — anonymous fetch 401s. Pinned on the first
                              # token-carrying install; until then install() size-gates
                              # and status() reports verified_pending (never a silent
-                             # skip). Same pattern voiceout.SEED_SHA256 uses.
+                             # skip). TOFU on first fetch.
 OUTPUT_RATE = 24_000                                   # neucodec is 50 Hz → 24 kHz audio
 BUILD_TIMEOUT = 60 * 60                                # torch wheel + llama-cpp build
 SYNTH_TIMEOUT = 600                                    # a whole paragraph on weak CPUs; a cold first run (model+mmap+codec warm) can exceed 180s after install
 CODEC_REPO = "neuphonic/neucodec"                      # PyTorch codec (encode+decode)
+# Revision pins (catalog review round 2, Nous #151546): the codec is NEVER
+# mirrored (2026-11-09 measurement), so the repo the loader pulls is recorded
+# at an exact revision for audit; the kind:"port" plumbing, when it lands,
+# downloads at PORT_REV — no floating `main`.
+CODEC_REV = "a940021324df13a07f44185f0a17c6dac3698179"     # neuphonic/neucodec @ 2026-11-11
+PORT_REV = "11873db8f834e8dc5b132d64b421fc4890ec45fe"      # bezzam/neucodec-hf  @ 2026-11-11
 
 # ---------------------------------------------------------------- source menu
 # Owner ruling 2026-11-09: every weights source we know of ships as a CHOICE —
@@ -85,6 +91,9 @@ SOURCES = {
                  "the most-downloaded source on the Hub)",
         "repo": "mradermacher/neutts-air-GGUF", "file": "neutts-air.Q8_0.gguf",
         "bytes": 802_659_296, "gated": False,
+        # Pinned per catalog review round 2 (Nous #151546): cross-verified —
+        # HF LFS oid matches this box's observed-sha256 from the day-one fetch.
+        "sha256": "589adb5df73ee56ef68cd2f3056d8c8b938bd6440f81221d99332bb51640b7ad",
         "codec": {"kind": "repo", "repo": CODEC_REPO},
     },
     "community-q4": {
@@ -92,6 +101,7 @@ SOURCES = {
                  "half the RAM — the watch-size quant)",
         "repo": "mradermacher/neutts-air-GGUF", "file": "neutts-air.Q4_K_M.gguf",
         "bytes": 596_267_936, "gated": False,
+        "sha256": "9e8ae3aefb85c617f6eabeec774619c59d402ed3f8096c28b842d0abdb6c98a1",
         "codec": {"kind": "repo", "repo": CODEC_REPO},
     },
     "official-q8": {
@@ -111,6 +121,7 @@ SOURCES = {
         "label": "Alt Q8_0 — MrDrinking re-quant (no account, ungated)",
         "repo": "MrDrinking/neutts-air-Q8_0-GGUF", "file": "neutts-air-q8_0.gguf",
         "bytes": 802_658_880, "gated": False,
+        "sha256": "ca552530b7e81a0756f71886fe32081195a653721e5a5b2f5d4ec0468d140ddb",
         "codec": {"kind": "repo", "repo": CODEC_REPO},
     },
 }
@@ -478,7 +489,8 @@ def _run() -> None:
                 _set("codec", "downloading the ungated NeuCodec port (~2.5 GB)")
                 for f in s["codec"]["files"]:
                     _download(f"https://huggingface.co/{s['codec']['repo']}"
-                              f"/resolve/main/{f}", cdir / f,
+                              f"/resolve/{s['codec'].get('rev', PORT_REV)}/{f}",
+                              cdir / f,
                               cbig if f.endswith(".safetensors") else 0)
             if not _size_ok(cdir / "model.safetensors", cbig):
                 raise RuntimeError("codec port download size mismatch — kept nothing")
@@ -500,10 +512,24 @@ def _sha_of(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _min_env(extra: "dict | None" = None) -> dict:
+    """Catalog review law (Nous #151546, 2026-11-10): never hand the inherited
+    gateway environment (every provider key) to third-party build/setup code.
+    Allowlist the basics, drop the rest. Mirrors stt_install._min_env."""
+    env = {k: v for k, v in os.environ.items()
+           if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP",
+                    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "XDG_CACHE_HOME",
+                    "http_proxy", "https_proxy", "no_proxy")}
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _run_proc(argv: list, phase: str) -> None:
     global _proc
     _proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True)
+                             text=True, env=_min_env())
     out = _proc.communicate(timeout=BUILD_TIMEOUT)[0] or ""
     if _proc.returncode != 0:
         raise RuntimeError(f"{phase} failed ({argv[0]} exit {_proc.returncode}): "
@@ -525,7 +551,8 @@ def _ensure_venv(venv: Path, setf) -> None:
     if not (venv / "bin" / "python").is_file():
         setf("venv", "creating the private venv")
         subprocess.run([_venv_python(), "-m", "venv", str(venv)],
-                       check=True, capture_output=True, timeout=300)
+                       check=True, capture_output=True, timeout=300,
+                       env=_min_env())
     if not (venv / ".neutts-installed").is_file():
         setf("runtime", "pip install (torch wheel + llama-cpp, minutes)")
         _run_proc([str(venv / "bin" / "python"), "-m", "pip", "install",
@@ -661,7 +688,8 @@ def build_cuda_gpu(idx: int) -> dict:
                     for extra in ("cmake", "ninja"):
                         subprocess.run([str(venv / "bin" / "python"), "-m", "pip",
                                         "install", "--no-input", "-q", extra],
-                                       check=True, capture_output=True, timeout=600)
+                                       check=True, capture_output=True, timeout=600,
+                                       env=_min_env())
                     r = subprocess.run(
                         [str(venv / "bin" / "python"), "-m", "pip", "install",
                          "--no-input", "-q", "--no-deps", "--no-binary", ":all:",
@@ -805,7 +833,7 @@ regex-on-text sees "no valid speech tokens" and dies even though the model is
 speaking. We iterate .generate() ids and resolve names from the GGUF vocab
 ourselves — immune to the renderer.
 """
-import argparse, json, os, re, select, sys, wave
+import argparse, json, os, re, select, sys, time, wave
 
 SPEECH = re.compile(r"^<\\|speech_(\\d+)\\|>$")
 # RESIDENT by owner ruling 2026-11-10: the model stays loaded — reply latency
@@ -922,6 +950,7 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
+    ap.add_argument("--state", default="", help="busy/idle marker file")
     ap.add_argument("--temperature", type=float, default=0.7)
     ap.add_argument("--top-k", type=int, default=50)
     a = ap.parse_args()
@@ -949,6 +978,17 @@ def main():
                 continue
             if req.get("cmd") == "quit":
                 return 0
+            # busy/idle marker (sibling-safe reaping): a worker mid-synth is
+            # NEVER reaped by another process's spawn guard — the 21:16
+            # ping-pong killed the owner's stream mid-draw.
+            _st = open(a.state, "w") if a.state else None
+            def _mark(state, _f=_st):
+                if _f:
+                    _f.seek(0); _f.truncate()
+                    _f.write(json.dumps({"pid": os.getpid(), "state": state,
+                                         "t": time.time()}))
+                    _f.flush()
+            _mark("busy")
             try:
                 text = open(req["text_file"], encoding="utf-8").read()
                 ref_text = open(req["ref_text"], encoding="utf-8").read()
@@ -960,6 +1000,9 @@ def main():
             except Exception as exc:
                 _proto.write(json.dumps({"ok": False,
                                          "error": str(exc)[:300]}) + "\\n")
+            _mark("idle")
+            if _st:
+                _st.close()
             _proto.flush()
     if not (a.text_file and a.ref_wav and a.ref_text and a.out):
         raise SystemExit("one-shot mode needs --text-file/--ref-wav/--ref-text/--out")
@@ -1017,13 +1060,20 @@ import atexit as _atexit            # noqa: E402  (next to the lifecycle state)
 _atexit.register(_shutdown_worker)
 
 
-def _reap_stray_workers() -> None:
-    """One resident worker per process, and NO orphans (measured 2026-11-10: the
-    gateway's SIGKILL during a stuck drain left air_runner children reparented to
-    init — each holding ~3.4 GB of model weight that nobody will ever speak with).
-    Before every fresh spawn, kill air_runner processes whose parent is init: they
-    are, by construction, not owned by the live gateway or dashboard. Cheap /proc
-    scan, stdlib only (rule 10)."""
+def _reap_stray_workers(keep: "set | None" = None) -> None:
+    """ONE air_runner on the machine, full stop (owner law 2026-11-11: the 4070
+    cannot afford a second ~4.4 GB copy — VRAM hit 97% with two twins and a
+    third spawn could not load). Not per-process, not per-gateway-parent —
+    SYSTEM-WIDE: every `air_runner.py --serve` that is not explicitly kept is
+    an exit. Covers every twin ever measured: init-parented orphans from killed
+    gates, sibling children of this gateway (two module instances, or a
+    lockless double-spawn race — live-proven 23:12), and a dashboard that
+    warmed its own while the gateway warmed another. The killed owner lazily
+    respawns on its NEXT speak; the survivor pays the model load once. Cheap
+    /proc scan, stdlib only (rule 10)."""
+    keep = keep or set()
+    _foreign_busy_at[0] = 0.0
+    busy = _worker_state_busy()
     try:
         pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
@@ -1031,18 +1081,87 @@ def _reap_stray_workers() -> None:
     for pid in pids:
         try:
             with open("/proc/%d/cmdline" % pid, "rb") as f:
-                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
-            if "air_runner.py" not in cmd:
+                argv0 = f.read().split(b"\0")
+                cmd = b" ".join(argv0).decode("utf-8", "replace")
+            if "air_runner.py" not in cmd or "--serve" not in cmd:
                 continue
-            with open("/proc/%d/stat" % pid) as f:
-                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-            if ppid == 1 and pid != os.getpid():
-                os.kill(pid, signal.SIGKILL)
-        except (OSError, ValueError, IndexError):
+            # argv[0] must BE the venv python: a grep/pgrep/shell whose own
+            # command line mentions the worker used to be reaped here (the
+            # -9 mystery in this very session's own probes).
+            if not (argv0 and argv0[0].endswith(b"/python")):
+                continue
+            if pid in keep or pid == os.getpid():
+                continue
+            if busy is not None and pid == busy:
+                # mid-synth on another surface (the 21:16 ping-pong killed the
+                # owner's stream): never reaped. Spawn guard defers instead.
+                _foreign_busy_at[0] = time.time()
+                continue
+            os.kill(pid, signal.SIGKILL)
+        except (OSError, ValueError):
             continue                 # raced/permission — best effort
 
 
+_foreign_busy_at = [0.0]             # ts of last seen foreign mid-synth worker
+
+
+def _worker_state_busy() -> "int | None":
+    """pid of the last announced worker while it claims BUSY and its marker
+    is fresher than one synth could take; None = nothing safe to protect."""
+    try:
+        st = json.loads((_root() / "worker.state").read_text())
+        if (st.get("state") == "busy"
+                and time.time() - float(st.get("t", 0)) < SYNTH_TIMEOUT):
+            return int(st.get("pid", -1))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 _WORKERS_ALL: list = []              # every worker this process ever spawned
+_SPAWN_LOCK = threading.RLock()      # check-then-spawn is ONE step (twin law)
+
+
+def _spawn_guard(w, want: str, seed):
+    """Check-then-spawn as ONE step (owner law 2026-11-11: never two TTS
+    workers — VRAM cannot afford it). Boot prewarm and the first watch request
+    once both read _WORKER=None a quarter-second apart and each loaded a full
+    ~4.4 GB model; the lock plus the system-wide reaper below makes that
+    structurally impossible: inside the lock the keep-set is the only thing
+    that survives, and a same-device live worker is adopted, never doubled."""
+    global _WORKER, _WORKER_DEV
+    with _SPAWN_LOCK:
+        w = _WORKER if _WORKER is not None else w   # re-read under the lock
+        if w is not None and _WORKER_DEV != want and w.poll() is None:
+            try:                           # lazy rebind: the pane flipped
+                w.terminate()              # cpu->gpu; next speak boots there
+                w.wait(timeout=5)
+            except Exception:
+                w.kill()
+            w = _WORKER = None
+        if w is not None and w.poll() is None and _WORKER_DEV == want:
+            _reap_stray_workers({w.pid})   # adopt the live one; sweep every twin
+            return w
+        if w is None or w.poll() is not None:
+            write_runner()
+            _reap_stray_workers()          # system-wide: no twins, no orphans
+            if _foreign_busy_at[0] and time.time() - _foreign_busy_at[0] < 60:
+                # A sibling surface (dashboard speaking vs this lane) is
+                # MID-SYNTH and cannot be reaped without clipping its audio.
+                # DEFER rather than twin on the 4070: honest retry (the speak
+                # attempt loop re-enters; its marker expires or flips idle).
+                return None
+            _WORKER = w = subprocess.Popen(
+                _serve_argv(seed), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, env=_runner_env(),
+                # background class: the engine must never outrank the
+                # gateway, sglang, or the owner's foreground work
+                preexec_fn=(lambda: os.nice(10) if os.name != "nt" else None))
+            _WORKER_DEV = want
+            _WORKERS_ALL.append(w)
+            _reap_extra_tracked(w)         # one worker per process, full stop
+        return w
 
 
 def _reap_extra_tracked(keep) -> None:
@@ -1094,8 +1213,19 @@ _NEXT = 0
 
 
 def _runner_env(device: Optional[str] = None) -> dict:
-    env = dict(os.environ, HF_HOME=str(_root() / "cache"),
-               HF_HUB_DISABLE_TELEMETRY="1", TMPDIR=str(_root()),
+    # Catalog review law (Nous #151546): NOTHING in this chain inherits the
+    # gateway environment — a pinned wheel's setup.py and the vendored neutts
+    # runtime must not see provider keys. Allowlist, then add what we require.
+    env = {k: v for k, v in os.environ.items()
+           if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP",
+                    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "XDG_CACHE_HOME",
+                    "http_proxy", "https_proxy", "no_proxy", "USER", "SHELL",
+                    "TERM", "TZ")}
+    env.update(HF_HOME=str(_root() / "cache"),
+               HF_HUB_DISABLE_TELEMETRY="1",
+               TMPDIR=str(_root()),
+               LD_LIBRARY_PATH=str(_root() / "cache"),
+               GIT_TERMINAL_PROMPT="0",
                # ONE worker, a bounded slice of the box (owner CPU-spike ruling
                # 2026-11-10): llama.cpp/torch default to ALL 32 threads and the
                # engine shares this host with sglang + the gateway itself.
@@ -1123,7 +1253,8 @@ def _serve_argv(seed=None, device: Optional[str] = None) -> list:
             "--serve", "--device", eff,
             "--model", str(_root() / "model" / s["file"]),
             "--codec", str(_root() / "codec") if s["codec"]["kind"] == "port"
-                       else s["codec"]["repo"]]
+                       else s["codec"]["repo"],
+            "--state", str(_root() / "worker.state")]
     if seed is not None:
         # neutts 1.4.1 seeds the sampler ONLY at construction, so a rotated
         # draw across a respawn needs the seed in argv, not just in the request.
@@ -1157,26 +1288,16 @@ def _worker_request(req: dict) -> None:
                     raise RuntimeError(
                         "GPU selected but its engine build is not ready — "
                         "Voice-out ▸ GPU row shows build progress")
-                if w is not None and _WORKER_DEV != want and w.poll() is None:
-                    try:                           # lazy rebind: the pane flipped
-                        w.terminate()              # cpu->gpu; next speak boots there
-                        w.wait(timeout=5)
-                    except Exception:
-                        w.kill()
-                    w = _WORKER = None
-                if w is None or w.poll() is not None:
-                    write_runner()
-                    _reap_stray_workers()          # init-parented leftovers from killed gates
-                    _WORKER = w = subprocess.Popen(
-                        _serve_argv(req.get("seed")), stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL, text=True, env=_runner_env(),
-                        # background class: the engine must never outrank the
-                        # gateway, sglang, or the owner's foreground work
-                        preexec_fn=(lambda: os.nice(10) if os.name != "nt" else None))
-                    _WORKER_DEV = want
-                    _WORKERS_ALL.append(w)
-                    _reap_extra_tracked(w)         # one worker per process, full stop
+                w = _spawn_guard(w, want, req.get("seed"))
+                if w is None:
+                    # deferred: sibling surface mid-synth (marker-guarded) —
+                    # wait; the attempt loop retries honestly, and the third
+                    # give-up stays in the honest RuntimeError shape.
+                    time.sleep(3)
+                    if attempt == 3:
+                        raise RuntimeError(
+                            "engine busy: another surface is speaking")
+                    continue
                 try:
                     w.stdin.write(json.dumps(req) + "\n")
                     w.stdin.flush()
@@ -1304,7 +1425,10 @@ def synth(text: str, card: Optional[dict], speed: float) -> tuple:
         raise RuntimeError("no voice card bound — record one or fetch the seed pack; "
                            "zero-shot cloning needs reference audio")
     voiceout = _voiceout()
-    ref_wav = voiceout._root() / voiceout.CARDS_DIR / f"{card['card_id']}.wav"
+    cid = str(card.get("card_id") or "")
+    if not voiceout._CARD_KEY_RE.fullmatch(cid):
+        raise RuntimeError(f"card id {cid!r} is not a safe filename")
+    ref_wav = voiceout._root() / voiceout.CARDS_DIR / f"{cid}.wav"
     if not ref_wav.is_file():
         raise RuntimeError(f"card {card['card_id']} has no reference wav on disk")
     ref_text = card.get("transcript") or ""

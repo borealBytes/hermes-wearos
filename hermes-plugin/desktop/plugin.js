@@ -15,7 +15,7 @@
 // `hermes -p <profile> plugins enable` — no hand-rolled config editor anymore.
 import { atom, host, haptic, useValue } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { useEffect } from 'react'
+import { Fragment, useEffect } from 'react'
 
 const FALLBACK_RELEASES = 'https://github.com/borealBytes/hermes-wearos/releases/latest'
 
@@ -43,6 +43,8 @@ const $busy = atom(false)
 const $error = atom('')
 const $code = atom('')
 const $pairNote = atom('')
+const $renaming = atom('')       // card_id whose label is being edited ('' = none)
+let _renameDraft = ''            // UNCONTROLLED draft: typing never re-renders
 
 let api = null
 const rest = (path, opts) => {
@@ -141,6 +143,17 @@ function voInstall () {
   } }))
 }
 
+// Catalog review round 2 (Nous #151546): plugin load no longer writes
+// tts.provider. This button IS the opt-in — its tooltip states exactly what
+// it changes, and the answer lands in the note line (never a silent action).
+async function voSetTts () {
+  $voNote.set('setting agent voice…')
+  await voiceAct(async () => {
+    const out = await rest('/voice', { method: 'POST', body: { action: 'set_tts_default' } })
+    $voNote.set((out && out.detail) || 'done')
+  })
+}
+
 // Sound test: the lane returns a real wav, the pane plays it. No engine → the
 // refusal text, never a silent button (issue #7 honesty rule).
 async function voSoundTest () {
@@ -211,19 +224,205 @@ const voSpeed = e => {
 }
 const voKaraoke = e => voiceAct(() => rest('/voice', {
   method: 'POST', body: { action: 'karaoke', karaoke: e.target.checked } }))
-const voDelete = cid => voiceAct(() => rest('/voice', {
-  method: 'POST', body: { action: 'card_delete', card: cid } }))
+// chunk mode (owner 2026-11-11: sentence draws lag between clips and the voice
+// shifts at every boundary — paragraph is the default; sentence stays one tap
+// away for snark-fast first audio). Buttons answer the click or name the failure.
+const voChunk = m => voiceAct(() => rest('/voice', {
+  method: 'POST', body: { action: 'chunk_mode', value: m } }))
+const $confirmDel = atom('')      // card_id armed for delete ('' = none)
+// Default picker feedback must be UNMISTAKABLE (owner 2026-11-11: "the
+// checkbox doesn't turn green"): theme-independent green accent, an optimistic
+// tick the instant you touch it (the refresh confirms, a failed POST reverts
+// it), and a green dot on the row itself — the truth never rides on a 12px
+// glyph the mono theme can flatten.
+const $defPick = atom('')
+const _isDefault = (voicing, cid) =>
+  ((((voicing && voicing.voices) || {}).__default__) === cid) || $defPick.get() === cid
+const voDelete = cid => { $confirmDel.set(''); voiceAct(() => rest('/voice', {
+  method: 'POST', body: { action: 'card_delete', card: cid } })) }
+// Rename is label-only: the card_id (uuid-ish slug) is the identity every
+// binding speaks; the name you see is display text and can change forever.
+const voRenameStart = (cid, label) => { _renameDraft = label; $renaming.set(cid) }
+const voRename = cid => {
+  const label = String(_renameDraft || '').trim().slice(0, 48)
+  $renaming.set('')
+  if (!label) return
+  voiceAct(() => rest('/voice', {
+    method: 'POST', body: { action: 'card_rename', card: cid, label } }))
+}
+
+
+// ── PANE-SIDE ENROLLMENT (owner 2026-11-11: "we can add voices from the pane
+// OR from the watch itself"). Same contract as the wrist: a freeform 3–12 s
+// take from the system default mic; the pipeline then HEARS it (Parakeet ->
+// real transcript -> measured pace) exactly like a watch enrollment. The take
+// travels as 16 kHz mono PCM16 WAV — the format cards speak — resampled and
+// mixed down in-page, so the server sees no format difference at all.
+const $enrolling = atom(false)
+const $recPhase = atom('idle')          // idle | rec | ready | send
+const $recSecs = atom(0)
+let _recEnd = null, _recT = null, _recBlob = null, _recUrl = '', _recName = ''
+const $recFrames = atom(0)
+function _f32ToWav16k (mono, srcRate) {   // Float32 mic capture -> 16k mono PCM16 WAV
+  const rate = 16000, n = Math.round(mono.length * rate / srcRate)
+  const f = new Float32Array(n)
+  const sc = mono.length / n
+  for (let i = 0; i < n; i++) {
+    const pos = i * sc, i0 = Math.floor(pos), i1 = Math.min(i0 + 1, mono.length - 1), w = pos - i0
+    f[i] = mono[i0] * (1 - w) + mono[i1] * w
+  }
+  const buf = new ArrayBuffer(44 + n * 2), dv = new DataView(buf)
+  const tag = (o, t) => { for (let i = 0; i < t.length; i++) dv.setUint8(o + i, t.charCodeAt(i)) }
+  tag(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); tag(8, 'WAVE'); tag(12, 'fmt ')
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true)
+  dv.setUint32(24, rate, true); dv.setUint32(28, rate * 2, true)
+  dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); tag(36, 'data')
+  dv.setUint32(40, n * 2, true)
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(-1, Math.min(1, f[i]))
+    dv.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true)
+  }
+  return new Uint8Array(buf)
+}
+function _b64 (u8) {
+  let bin = ''
+  for (let i = 0; i < u8.length; i += 0x8000)
+    bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000))
+  return window.btoa(bin)
+}
+async function voRecStart () {
+  $voNote.set('opening the microphone…')
+  // RAW PCM capture (owner 2026-11-11: MediaRecorder froze between stop and
+  // ready on the 12 s auto-stop — twice). No codec, no blob decode: a
+  // ScriptProcessor taps the mic straight into Float32 buffers, and the WAV
+  // is assembled synchronously at stop. The recorder can no longer have a
+  // secret life; the row can only be idle, recording, or holding a take.
+  let stream
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(
+      { audio: { channelCount: 1, echoCancellation: false,
+                 noiseSuppression: false, autoGainControl: true } })
+  } catch (e) {
+    $voNote.set('microphone refused: ' + String((e && e.message) || e) +
+                ' — or record the take from the watch')
+    return
+  }
+  _recBlob = null
+  const ctx = new (window.AudioContext || window.webkitAudioContext)()
+  ctx.resume().catch(() => {})
+  const src = ctx.createMediaStreamSource(stream)
+  const mute = ctx.createGain()
+  mute.gain.value = 0                    // monitor path stays silent, no echo
+  const proc = ctx.createScriptProcessor(4096, 1, 1)
+  const parts = []
+  proc.onaudioprocess = (ev) => {
+    if ($recPhase.get() === 'rec') {
+      parts.push(new Float32Array(ev.inputBuffer.getChannelData(0)))
+      $recFrames.set($recFrames.get() + ev.inputBuffer.length)
+    }
+  }
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination)
+  _recEnd = () => {
+    clearInterval(_recT)
+    try { proc.disconnect(); src.disconnect(); mute.disconnect() } catch { /* gone */ }
+    stream.getTracks().forEach(t => t.stop())
+    let n = 0
+    for (const q of parts) n += q.length
+    if (!n) {
+      $voNote.set('the microphone handed back nothing — check the input device')
+      $recPhase.set('idle'); $recSecs.set(0); ctx.close().catch(() => {})
+      return
+    }
+    const mono = new Float32Array(n)
+    let off = 0
+    for (const q of parts) { mono.set(q, off); off += q.length }
+    _recBlob = _f32ToWav16k(mono, ctx.sampleRate)
+    $recSecs.set(Math.round(n / ctx.sampleRate * 10) / 10)
+    $recPhase.set('ready')
+    ctx.close().catch(() => {})
+  }
+  $recPhase.set('rec')
+  $recSecs.set(0)
+  clearInterval(_recT)
+  const tick = () => {
+    const v = Number($recSecs.get() || 0) + 0.5
+    $recSecs.set(v)
+    if ($recFrames.get() > 0 && v >= 12.5) voRecStop()   // 3–12 s law; the gateway re-proves it
+    else if (v >= 14) {                                   // 14 s with ZERO frames: dead pipe
+      voRecStop()
+      $voNote.set('the microphone stream carried no audio at all (0 samples in ' +
+                  Math.floor(v) + ' s) — another app owns the device, or the OS ' +
+                  'mic permission was revoked for this app')
+    }
+  }
+  tick()                       // first increment lands with the click, not 500 ms later
+  _recT = setInterval(tick, 500)
+}
+function voRecStop () {
+  // synchronous handoff: _recEnd assembles the WAV on the spot — there is no
+  // async decode step left that could fail to call back.
+  if (_recEnd) { const f = _recEnd; _recEnd = null; f() }
+}
+function voRecPlay () {
+  if (!_recBlob) return
+  if (_recUrl) URL.revokeObjectURL(_recUrl)
+  _recUrl = URL.createObjectURL(new window.Blob([_recBlob], { type: 'audio/wav' }))
+  new window.Audio(_recUrl).play().catch(() => $voNote.set('playback blocked by the browser'))
+}
+function voRecRetry () {
+  _recBlob = null
+  if (_recUrl) { URL.revokeObjectURL(_recUrl); _recUrl = '' }
+  $recPhase.set('idle'); $recSecs.set(0); $recFrames.set(0)
+}
+function voRecClose () { voRecStop(); voRecRetry(); $enrolling.set(false) }
+async function voRecConfirm () {
+  const label = String(_recName || '').trim().slice(0, 48)
+  if (!label) { $voNote.set('give the voice a name first'); return }
+  if (!_recBlob) return
+  if ((_recBlob.length - 44) / 2 / 16000 < 3) {
+    $voNote.set('too short — talk for 3–12 seconds'); return
+  }
+  $recPhase.set('send')
+  $voNote.set('sending your take… (compressed, then the gateway listens to it)')
+  // A ✓ never answers with silence (doctrine): every failure mode of the
+  // upload lands as a note line under the play button, not a dead row.
+  const gz = (_recBlob && window.CompressionStream && ($voice.get() || {}).revision)
+    ? await new Response(new Blob([_recBlob])
+        .stream().pipeThrough(new window.CompressionStream('gzip'))).arrayBuffer()
+    : null
+  await voiceAct(async () => {
+    const out = await rest('/voice', {
+      method: 'POST',
+      body: { action: 'card_create', label, transcript: '',
+              gzip: !!gz, wav_b64: _b64(gz ? new Uint8Array(gz) : _recBlob) } })
+    if (out && out.error) { $voNote.set('gateway refused: ' + out.error); throw new Error(out.error) }
+    if (out && out.card_id) {
+      $voNote.set('voice added' + (out.transcript ? ' — heard: "' +
+        String(out.transcript).slice(0, 60) + '"' : ' (words arrive when the engine is up)'))
+      voRecRetry()
+    } else {
+      $voNote.set('gateway answer made no sense: ' + JSON.stringify(out).slice(0, 120))
+      voRecRetry()
+    }
+  }).catch(e => {
+    $voNote.set('enroll upload failed: ' + String((e && e.message) || e).slice(0, 200))
+    voRecRetry()
+  })
+}
 
 async function act (fn) {
   haptic('tap')
   $busy.set(true)
-  try { await fn(); await refresh() } finally { $busy.set(false) }
+  // A failed call must never be silent (pane doctrine): surface it in the
+  // card's own error line before refresh() has a chance to overwrite it.
+  try { await fn() } catch (e) { $error.set(`wearos: ${String((e && e.message) || e)}`) }
+  try { await refresh() } finally { $busy.set(false) }
 }
 
 // One checkbox = one POST = one fixed-argv `hermes -p <profile> plugins enable|disable`
 async function toggle (profile, on) {
   await act(async () => {
-    const out = await rest('/enable', { method: 'POST', body: { profile, enable: on } })
+    const out = await rest('/enable', { method: 'POST', body: { agent: profile, enable: on } })
     if (out && out.ok === false) {
       host.notify({ kind: 'error', message: `wearos: ${out.detail || out.error}` })
     }
@@ -284,7 +483,7 @@ async function revoke (name, label, profile) {
 }
 
 async function setAlerts (profile, pref) {
-  await act(() => rest('/alerts', { method: 'POST', body: { profile, pref } }))
+  await act(() => rest('/alerts', { method: 'POST', body: { agent: profile, pref } }))
 }
 
 // STT install consent (sudo law, D16 rework): the button opens an APPROVAL CARD that
@@ -385,6 +584,10 @@ function WearKitPane () {
   const voToken = useValue($voToken)
   const voText = useValue($voText)
   const voNote = useValue($voNote)
+  const enrolling = useValue($enrolling)
+  const recPhase = useValue($recPhase)
+  const recSecs = useValue($recSecs)
+  const recFrames = useValue($recFrames)
   const ask = useValue($sttAsk)
   const sttTyped = useValue($sttTyped)
   const sttNote = useValue($sttErr)
@@ -414,6 +617,7 @@ function WearKitPane () {
   const windowOpen = !!pairing.window
   const pending = pairing.pending || []
   const lock = pairing.claim_lock || {}
+  const tailnet = (status && status.tailnet) || {}
   const releases = (status && status.apk_release_url) || FALLBACK_RELEASES
   const enabledCount = profiles.filter(p => p.enabled).length
   // owner ruling 2026-11-10: enable implies the grant (one checkbox); each row's
@@ -426,7 +630,7 @@ function WearKitPane () {
   const allEnabled = profiles.length > 0 && profiles.every(p => p.enabled)
   const enableAll = on => act(async () => {
     for (const p of profiles.filter(q => !!q.enabled !== on)) {
-      const out = await rest('/enable', { method: 'POST', body: { profile: p.name, enable: on } })
+      const out = await rest('/enable', { method: 'POST', body: { agent: p.name, enable: on } })
       if (out && out.ok === false) {
         host.notify({ kind: 'error', message: `wearos ${p.name}: ${out.detail || out.error}` })
       }
@@ -436,16 +640,40 @@ function WearKitPane () {
   const setAgentVoice = (name, card) => voiceAct(() => rest('/voice', {
     method: 'POST', body: { action: 'voice', agent: name, card } }))
 
-  const lights = Object.entries(checks).map(([name, check]) =>
-    jsx('div', {
+  // Health row, humanized (owner 2026-11-11: "explain them to me, aligned with
+  // the open-window button"). Raw keys were internals leaking into UI. Each row
+  // says what it MEANS; the pairing row carries the WINDOW truth, not the
+  // always-on door truth — closed is the healthy default, so it is a calm grey,
+  // never a red alarm. The button above opens it; this row now tells the truth
+  // about that exact state.
+  const LIGHT = {
+    tailscaled: ['tailscale daemon', 'the private network this kit runs on'],
+    claim_door: ['pairing window', 'new watches can pair only while this is open (~5 min, from the Pair button)'],
+    private_lane: ['private lane', 'the watch-only door (42654): audio + pairing, never public'],
+    funnel: ['tailscale funnel', 'https front that lets a watch reach the pairing door'],
+    devices: ['paired watches', 'watches with a live pairing on this gateway'],
+  }
+  const lights = Object.entries(checks).map(([name, check]) => {
+    const [label, tip] = LIGHT[name] || [name, '']
+    if (name === 'claim_door')
+      return jsxs('div', {
+        className: 'flex items-center justify-between gap-2 text-sm',
+        children: [
+          jsxs('span', { title: tip, className: 'text-(--ui-text-secondary)',
+                         children: [windowOpen ? '✅ ' : '⬜ ', label] }),
+          jsx('span', { className: 'text-[10px] text-(--ui-text-tertiary)',
+                        children: windowOpen ? `open — ${(pairing.window.seconds_left||0)}s left` : 'closed (normal)' })
+        ]
+      }, name)
+    return jsx('div', {
       className: 'flex items-center justify-between gap-2 text-sm',
       children: jsxs('span', {
-        // owner ruling 2026-11-10: glanceable green/red — an emoji checkbox, not
-        // a grey dot you have to squint at. Failure keeps the reason inline.
+        title: tip,
         className: check.ok ? 'text-(--ui-text-secondary)' : 'text-(--ui-text-danger)',
-        children: [check.ok ? '✅ ' : '❌ ', name, check.ok ? '' : ` — ${check.detail}`]
+        children: [check.ok ? '✅ ' : '❌ ', label, check.ok ? '' : ` — ${check.detail}`]
       })
-    }, name))
+    }, name)
+  })
 
   return jsxs('div', {
     className: 'flex h-full flex-col gap-2 overflow-y-auto p-3 text-sm',
@@ -531,10 +759,46 @@ function WearKitPane () {
               })
             ]
           }),
+          // owner ruling 2026-11-10 ~22:2x: the host row sits DIRECTLY under the
+          // card title, above the code/approve row — label 'wear kit host', value
+          // bare hostname (no scheme, no port: the app completes them, minimal-input
+          // law), explanation as a hover tooltip. Derived, never narrated.
+          tailnet.host ? jsxs('div', {
+            className: 'flex items-center gap-2 text-[10px]',
+            title: 'type this on the watch — Settings ▸ Gateways ▸ add gateway (the app fills in http:// and the port)',
+            children: [
+              jsx('span', {
+                className: 'text-(--ui-text-tertiary)',
+                children: 'wear kit host'
+              }),
+              jsx('code', {
+                className: 'rounded bg-(--ui-bg-secondary) px-1 py-0.5 select-all',
+                children: tailnet.host
+              }),
+              jsx('button', {
+                className: 'rounded border border-(--ui-border) px-1.5 py-0.5 disabled:opacity-50',
+                type: 'button', disabled: busy,
+                onClick: () => {
+                  navigator.clipboard.writeText(tailnet.host)
+                    .then(() => $pairNote.set('host copied'))
+                    .catch(() => $pairNote.set('copy failed — select the host'))
+                },
+                children: 'copy'
+              })
+            ]
+          }, 'tailnet-address') : jsx('div', {
+            className: 'text-[10px] text-(--ui-text-tertiary)',
+            children: tailnet.reason === 'tailscale-missing'
+              ? 'tailscale not on this machine — the gateway address stays whatever URL you serve.'
+              : tailnet.reason === 'not-logged-in'
+                ? 'tailscale logged out on this machine — log in and this line fills itself.'
+                : null
+          }, 'tailnet-address'),
           pending.map(p => jsx('div', {
             className: 'text-xs text-(--ui-text-secondary)',
-            children: `watch shows ${p.code} — ${p.label} [${p.state}]`
-          }, p.code)),
+            // the code is a secret: the watch SCREEN is its only display (Nous #151546)
+            children: `waiting: ${p.label} [${p.state}, ${p.seconds_left}s]`
+          }, p.pair_id)),
           jsxs('div', {
             className: 'flex items-center gap-1',
             children: [
@@ -556,6 +820,14 @@ function WearKitPane () {
             className: 'text-[10px] text-(--ui-text-tertiary)',
             children: 'codes typed HERE or in a terminal (hermes watch pair <CODE>) — messaging platforms route you to your computer.'
           }),
+          jsx('div', {
+            className: 'flex gap-3 text-[10px]',
+            children: [
+              jsx('a', { className: 'underline', href: 'https://login.tailscale.com/admin/settings/keys', rel: 'noreferrer', target: '_blank', children: 'tailscale API key' }),
+              jsx('a', { className: 'underline', href: 'https://login.tailscale.com/admin/settings/oauth', rel: 'noreferrer', target: '_blank', children: 'oauth client' }),
+              jsx('a', { className: 'underline', href: 'https://huggingface.co/settings/tokens', rel: 'noreferrer', target: '_blank', children: 'HF token' })
+            ]
+          }, 'source-links'),
           // owner ruling 2026-11-10 ~16:55: the paired list lives INSIDE this
           // card — pair, then see them; one box for the whole pairing concern.
           devices.length ? jsxs('div', {
@@ -732,9 +1004,25 @@ function WearKitPane () {
         className: 'flex flex-col gap-1 rounded border border-(--ui-border) p-2',
         children: [
           jsxs('div', {
-            className: 'flex items-center justify-between',
+            className: 'flex items-center justify-between gap-2',
             children: [
-              jsx('span', { className: 'font-medium', children: '🔊 Voice-out' }),
+              jsx('span', { className: 'font-medium shrink-0 whitespace-nowrap', children: '🔊 Voice-out' }),
+              // build stamp (owner debugging law 2026-11-11): the pane must
+              // SAY which copy it is running — no more 'did my reopen take?'
+              jsx('span', {
+                className: 'text-[9px] text-(--ui-text-tertiary)',
+                title: 'pane build — if this is older than the latest commit, quit and reopen',
+                children: '· ' + (((voice || {}).revision) || 'build')
+              }),
+              jsx('button', {
+                className: 'shrink-0 whitespace-nowrap text-[10px] text-(--ui-text-secondary) hover:text-(--ui-text) underline decoration-dotted underline-offset-2',
+                type: 'button',
+                title: 'writes tts.provider = wearkit-gateway in this profile\u2019s '
+                     + 'config (the agent speaks with this engine everywhere) — an '
+                     + 'explicit pick of yours is never overwritten',
+                onClick: voSetTts,
+                children: 'set agent voice'
+              }),
               air.installed && (air.model_verified || air.verified_pending)
                 ? (air.engine || {}).phase === 'warm'
                   ? jsx('span', { className: 'text-xs text-(--ui-text-success, --ui-text-secondary)', children: '✓ model loaded — ready' })
@@ -897,7 +1185,18 @@ function WearKitPane () {
                   jsx('input', { type: 'checkbox', checked: !!voicing.karaoke, disabled: busy, onChange: voKaraoke }),
                   jsx('span', { className: 'text-[10px] text-(--ui-text-tertiary)', children: 'karaoke' })
                 ]
-              })
+              }),
+              // chunk mode segmented: sentence | paragraph (theme-proof active: inline green)
+              jsx('span', { className: 'text-[10px] text-(--ui-text-tertiary)', children: 'chunk' }),
+              ...['sentence', 'paragraph'].map(m => jsx('button', {
+                className: 'cursor-pointer text-[10px]',
+                style: (voicing.chunk || 'paragraph') === m
+                  ? { color: '#4ade80', textDecoration: 'underline', textUnderlineOffset: '3px' }
+                  : { color: 'var(--ui-text-tertiary, #888)' },
+                disabled: busy,
+                onClick: () => voChunk(m),
+                children: m
+              }, 'chunk-' + m))
             ]
           }) : null,
 
@@ -906,24 +1205,159 @@ function WearKitPane () {
             ? jsxs('div', {
                 className: 'flex flex-col gap-0.5',
                 children: [
-                  ...Object.entries(voicing.cards).map(([cid, m]) => jsxs('div', {
-                    className: 'flex items-center justify-between gap-1 text-xs',
-                    children: [
-                      jsxs('span', {
-                        className: 'text-(--ui-text-secondary)',
-                        children: [m.label || cid.slice(0, 8),
-                                   m.ref_rate ? ` · ${Math.round(m.ref_rate)} wpm` : '']
-                      }),
-                      jsx('button', {
-                        className: 'rounded border border-(--ui-border) px-1 py-0.5 text-[10px] disabled:opacity-50',
-                        type: 'button', disabled: busy, onClick: () => voDelete(cid),
-                        children: '✕'
-                      })
-                    ]
-                  }, cid))
+                  ...Object.entries(voicing.cards).map(([cid, m]) =>
+                    $renaming.get() === cid ? jsxs('div', {
+                      className: 'flex items-center gap-1',
+                      children: [
+                        jsx('input', {
+                          className: 'min-w-0 flex-1 rounded border border-(--ui-border) bg-transparent px-1 py-0.5 text-xs',
+                          type: 'text', defaultValue: _renameDraft, maxLength: 48,
+                          // autoFocus: the box IS the click target's follow-up
+                          autoFocus: true,
+                          onInput: (e) => { _renameDraft = e.target.value },
+                          onKeyDown: (e) => { if (e.key === 'Enter') voRename(cid); if (e.key === 'Escape') $renaming.set('') }
+                        }),
+                        jsx('button', {
+                          className: 'rounded border border-(--ui-border) px-1 py-0.5 text-[10px] disabled:opacity-50',
+                          type: 'button', disabled: busy, onClick: () => voRename(cid),
+                          children: '✓'
+                        }),
+                        jsx('button', {
+                          className: 'rounded border border-(--ui-border) px-1 py-0.5 text-[10px]',
+                          type: 'button', onClick: () => $renaming.set(''),
+                          children: '✕'
+                        })
+                      ]
+                    }, cid) : jsxs('div', {
+                      className: 'flex items-center justify-between gap-1 text-xs',
+                      children: [
+                        // DEFAULT PICKER (owner: "I need a checkbox to select default
+                        // model — that went away"): same /voice action with the
+                        // __default__ agent key = the Voice-out default every
+                        // dropdown-less agent speaks with.
+                        jsx('input', {
+                          type: 'checkbox', disabled: busy,
+                          style: { accentColor: '#4ade80' },
+                          checked: _isDefault(voicing, cid),
+                          title: 'Voice-out default (agents without their own pick speak this one)',
+                          onClick: () => { $defPick.set(cid) },
+                          onChange: () => setAgentVoice('__default__', cid)
+                            .then(() => $defPick.set('')).catch(() => {})
+                        }),
+                        // The NAME IS THE RENAME HANDLE (owner: "click on a model or a
+                        // voice sample name, rename it right there") — no separate
+                        // pencil, one control per concern.
+                        jsxs('span', {
+                          className: 'min-w-0 flex-1 cursor-pointer truncate text-(--ui-text-secondary)',
+                          title: 'click to rename (the id never changes)',
+                          onClick: () => voRenameStart(cid, m.label || ''),
+                          children: [m.label || cid.slice(0, 8),
+                                     m.ref_rate ? ` · ${Math.round(m.ref_rate)} wpm` : '']
+                        }),
+                        _isDefault(voicing, cid) ? jsx('span', {
+                          className: 'shrink-0 text-[10px]', style: { color: '#4ade80' },
+                          children: '● default'
+                        }) : null,
+                        jsx('button', {
+                          // A voice is irreplaceable audio — the ✕ asks first
+                          // (owner 2026-11-11): one tap arms, the next deletes.
+                          className: `rounded border px-1 py-0.5 text-[10px] disabled:opacity-50 ${
+                            $confirmDel.get() === cid
+                              ? 'border-(--ui-text-danger) text-(--ui-text-danger)'
+                              : 'border-(--ui-border)'}`,
+                          type: 'button', disabled: busy,
+                          title: $confirmDel.get() === cid ? 'tap again to really delete'
+                                                            : 'delete this voice',
+                          onClick: () => $confirmDel.get() === cid ? voDelete(cid)
+                                                                    : $confirmDel.set(cid),
+                          children: $confirmDel.get() === cid ? 'sure?' : '✕'
+                        })
+                      ]
+                    }, cid))
                 ]
               })
             : null,
+          // + ADD A VOICE (owner 2026-11-11): sits BELOW the list; clicking it
+          // slides the enrollment row in ABOVE the button — name it, record,
+          // listen, confirm. The take runs the exact watch pipeline.
+          jsxs('div', {
+            className: 'flex flex-col gap-0.5 pt-1',
+            children: [
+              enrolling ? jsxs('div', {
+                className: 'flex items-center gap-1 text-xs',
+                children: [
+                  (recPhase === 'idle' || recPhase === 'rec')
+                    ? jsx('input', {
+                        className: 'min-w-0 flex-1 rounded border border-(--ui-border) bg-transparent px-1 py-0.5 text-xs',
+                        type: 'text', maxLength: 48, placeholder: 'voice name',
+                        defaultValue: _recName, autoFocus: true,
+                        onInput: (e) => { _recName = e.target.value }
+                      })
+                    : jsxs('span', {
+                        className: 'min-w-0 flex-1 truncate text-(--ui-text-secondary)',
+                        children: [String(_recName || ''),
+                                   ' · ', (recSecs || 0).toFixed(1), 's',
+                                   recPhase === 'rec'
+                                     ? ` · ${recFrames} samples`
+                                     : '',
+                                   _recBlob ? ` · ${Math.round(_recBlob.length / 1024)} KB` : '']
+                      }),
+                  recPhase === 'rec'
+                    ? jsxs('span', {
+                        className: 'shrink-0 tabular-nums text-(--ui-text-danger)',
+                        children: [`${Math.floor(recSecs || 0)}s`]
+                      })
+                    : null,
+                  recPhase === 'idle'
+                    ? jsx('button', {
+                        className: 'shrink-0 rounded border border-(--ui-text-danger) px-1.5 py-0.5 text-[10px] text-(--ui-text-danger)',
+                        type: 'button', disabled: busy, title: 'record 3–12 s from your mic',
+                        onClick: voRecStart, children: '● record'
+                      })
+                    : null,
+                  recPhase === 'rec'
+                    ? jsx('button', {
+                        className: 'shrink-0 rounded border border-(--ui-border) px-1.5 py-0.5 text-[10px]',
+                        type: 'button', onClick: voRecStop, children: '■ stop'
+                      })
+                    : null,
+                  recPhase === 'ready'
+                    ? jsxs(Fragment, { children: [
+                        jsx('button', {
+                          className: 'shrink-0 rounded border border-(--ui-border) px-1.5 py-0.5 text-[10px]',
+                          type: 'button', title: 'hear the raw take before it becomes a voice',
+                          onClick: voRecPlay, children: '▶ play'
+                        }),
+                        jsx('button', {
+                          className: 'shrink-0 rounded border border-(--ui-border) px-1.5 py-0.5 text-[10px]',
+                          type: 'button', title: 'create the voice (Parakeet will transcribe the take)',
+                          onClick: voRecConfirm, children: '✓ confirm'
+                        }),
+                        jsx('button', {
+                          className: 'shrink-0 rounded border border-(--ui-border) px-1.5 py-0.5 text-[10px]',
+                          type: 'button', title: 'throw this take away and record again',
+                          onClick: voRecRetry, children: '↺ redo'
+                        })
+                      ] })
+                    : null,
+                  recPhase === 'send'
+                    ? jsx('span', {
+                        className: 'shrink-0 text-[10px] text-(--ui-text-tertiary)',
+                        children: 'listening to your take…'
+                      })
+                    : null
+                ]
+              }) : null,
+              jsx('button', {
+                className: 'self-start rounded border border-(--ui-border) px-1.5 py-0.5 text-[10px] text-(--ui-text-secondary)',
+                type: 'button',
+                title: enrolling ? 'close the recorder'
+                                        : 'enroll a new voice right here (system mic)',
+                onClick: () => enrolling ? voRecClose() : $enrolling.set(true),
+                children: enrolling ? '✕ close' : '＋ add a voice'
+              })
+            ]
+          }),
           WATCH_TTS_UI ? jsx('div', {
             className: 'text-[10px] text-(--ui-text-tertiary)',
             children: 'record more voices from the watch — yours, or anyone’s (recorder ships with the player)'

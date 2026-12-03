@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -69,12 +71,24 @@ def _p():
     return _wearos()
 
 
+def _launch_profile() -> str:
+    """Name of the profile whose config mounted THIS plugin instance — the
+    pane's host. The gateway process's HERMES_HOME is its launch scope: the
+    root home is 'default', a profiles/<name> home is that named profile."""
+    home = str(Path(os.environ.get("HERMES_HOME",
+                                   str(Path.home() / ".hermes"))).resolve())
+    m = re.search(r"[\\/]profiles[\\/]([^\\/]+)$", home)
+    return m.group(1) if m else "default"
+
+
 # ── status ─────────────────────────────────────────────────────────────────────
 @router.get("/status")
 def status(api: int = 0):
     """The exact JSON `watch_status` gives the agent — door/lane bits included."""
     payload = json.loads(_p()._tool_watch_status({"api": bool(api)}))
     payload["door"] = {"listening": bool(_p()._door_listening())}
+    # the address to TYPE INTO THE WATCH, derived live (owner 2026-11-10):
+    payload["tailnet"] = _p().tailnet_gateway_url()
     return payload
 
 
@@ -123,38 +137,58 @@ def devices_revoke(body: dict):
 
 
 # ── per-agent key grants (D17) ─────────────────────────────────────────────────
+# NOTE body-key law (owner pane 403s, 2026-11-10): the desktop's native proxy
+# (dashboard_auth/native_http._own_profile) 403s ANY JSON body whose `profile`
+# key names a profile other than the session's scope — and this pane drives
+# OTHER agents from the default session. Cross-agent bodies therefore key the
+# target as `agent`; `profile` is still accepted for back-compat (direct curl,
+# older panes), never preferred.
 @router.post("/grants")
 def grants(body: dict):
-    profile = str(body.get("profile", "")).strip().lower()
+    profile = str(body.get("agent") or body.get("profile", "")).strip().lower()
     if not profile:
-        return {"error": "profile is required"}
+        return {"error": "agent is required"}
     return {"grants": _p()._engine().set_grant(profile, bool(body.get("allow", True)))}
 
 
 # ── cron alerts (D14) ──────────────────────────────────────────────────────────
 @router.post("/alerts")
 def alerts(body: dict):
-    profile = str(body.get("profile", "")).strip().lower()
+    profile = str(body.get("agent") or body.get("profile", "")).strip().lower()
     pref = str(body.get("pref", "all")).strip().lower()
     if not profile or pref not in ("all", "fail", "off"):
-        return {"error": "profile and pref (all|fail|off) are required"}
-    return {"profile": profile, "pref": _p()._engine().set_alert_pref(profile, pref)}
+        return {"error": "agent and pref (all|fail|off) are required"}
+    return {"agent": profile, "pref": _p()._engine().set_alert_pref(profile, pref)}
 
 
 # ── enablement (review fix: delegate to `hermes -p <profile> plugins enable`,
 #    never a hand-rolled config.yaml editor) ────────────────────────────────────
 @router.post("/enable")
 def enable(body: dict):
-    profile = str(body.get("profile", "")).strip().lower()
+    profile = str(body.get("agent") or body.get("profile", "")).strip().lower()
     if not profile:
-        return {"error": "profile is required (no silent all-profiles default)"}
+        return {"error": "agent is required (no silent all-profiles default)"}
+    if not bool(body.get("enable", True)) and profile == _launch_profile():
+        # OWNER RULING 2026-11-11 (v0.3.3, supersedes the v0.3.2 refusal): the
+        # checkbox means WATCH PRESENCE, not "kill the plugin". Unchecking the
+        # host's own box revokes its grant — the agent leaves the watch — while
+        # Wear Kit keeps running here to host this pane and the watch lane. The
+        # full off-switch is the Plugins page toggle (or the CLI); it stays
+        # honest because THAT control names what it does.
+        _p()._engine().set_grant(profile, False)
+        _p().refresh_inventory_row(profile)
+        return {"name": profile, "ok": True, "verb": "enable",
+                "detail": "removed from the watch — Wear Kit still runs here (hosts this pane); "
+                          "full disable lives on the Plugins page"}
     res = _p().delegate_enablement(profile, bool(body.get("enable", True)))
     if res.get("ok"):
         # owner ruling 2026-11-10: enabling IS the whole decision — the grant
         # (watch may use this agent's key) rides with it; no second checkbox.
         _p()._engine().set_grant(profile, bool(body.get("enable", True)))
-        _p().invalidate_inventory()   # the row just changed; don't make the pane
-                                      # wait on a TTL to see its own click land
+        # the row just changed: re-read THAT row synchronously (one CLI) and
+        # splice it — the pane's very next fetch sees its own click, no flash.
+        # The full fan-out invalidation still runs behind it for the others.
+        _p().refresh_inventory_row(profile)
     return res
 
 
@@ -206,10 +240,26 @@ def _voice_mods(ensure: bool = False):
             importlib.import_module(w.__name__ + ".align_parakeet"))
 
 
+def _installed_revision() -> str:
+    """The revision the gateway ACTUALLY loaded (install-metadata pin), so the
+    pane header can stamp truth instead of a build-time string that lies after
+    the next commit (owner 2026-11-11: 'I still see 7A2129' — static stamps do
+    that)."""
+    try:
+        import json, os
+        p = os.path.join(os.path.expanduser("~"), ".hermes", "plugins",
+                         ".install-metadata.json")
+        with open(p, encoding="utf-8") as f:
+            return str(json.load(f).get("wearos", {}).get("revision", ""))[:8]
+    except Exception:
+        return ""
+
+
 @router.get("/voice")
 def voice():
     vo, ta, al = _voice_mods(ensure=True)
-    return {"voice": vo.status(),
+    return {"revision": _installed_revision(),
+            "voice": vo.status(),
             "air": ta.status() | {"sources": ta.sources_menu(), "slots": ta._slots(),
                                   "preview": ta.preview(), "engine": ta.engine_state(),
                                   "devices": ta.devices()},
@@ -253,17 +303,55 @@ def voice_post(body: dict):
         # CUDA variant build; the engine keeps speaking on CPU meanwhile and
         # rebinds the worker the moment the build is done. SPEC 19.4(m).
         return ta.set_device(str(body.get("device") or "cpu"))
+    if action == "set_tts_default":
+        # Catalog review round 2 (Nous #151546): explicit opt-in replaces the
+        # config write plugin-load used to do. The button states the change.
+        return _p().set_tts_default()
     if action == "speed":
         return vo.set_speed(float(body.get("speed", 1.0)))
     if action == "karaoke":
         return vo.set_karaoke(bool(body.get("karaoke", True)))
+    if action == "chunk_mode":                    # sentence | paragraph (v0.3.4)
+        return vo.set_chunk_mode(str(body.get("value", "")))
     if action == "voice":                       # per-agent default card
         return vo.set_voice(str(body.get("agent") or "default"),
                             str(body.get("card") or ""))
     if action == "mode":
         return vo.set_mode(str(body.get("agent") or "default"),
                            str(body.get("mode") or "gateway"))
+    if action == "card_create":
+        import base64
+        import logging
+        try:
+            blob = base64.b64decode(str(body.get("wav_b64") or ""), validate=True)
+            if body.get("gzip"):
+                import gzip
+                blob = gzip.decompress(blob)
+            logging.getLogger("hermes.wearos").warning(
+                "voice card_create: %s label=%r b64=%dKB wav=%dKB gzip=%s",
+                "ok", str(body.get("label") or "")[:24],
+                len(str(body.get("wav_b64") or "")) // 1024, len(blob) // 1024,
+                bool(body.get("gzip")))
+            # transcript "" = the freeform lane: Parakeet hears the take and
+            # the card stores the REAL words (owner 2026-11-11). A pane
+            # enrollment is a first-class voice, not a second-class watch echo.
+            card = vo.create_card(
+                blob, str(body.get("label") or "pane voice")[:48],
+                source=str(body.get("source") or "pane-record")[:24],
+                transcript="")
+            logging.getLogger("hermes.wearos").warning(
+                "voice card created: %s rate=%s", card.get("card_id"),
+                card.get("ref_rate"))
+            return card
+        except Exception as exc:
+            logging.getLogger("hermes.wearos").warning(
+                "voice card_create FAILED: %r", exc)
+            return {"error": str(exc)[:300]}
     if action == "card_delete":
         return vo.delete_card(str(body.get("card") or ""))
+    if action == "card_rename":
+        return vo.rename_card(str(body.get("card") or ""),
+                              str(body.get("label") or ""))
     return {"error": f"unknown voice action {action!r} — select|install|cancel|"
-                     "soundtest|speed|karaoke|voice|mode|card_delete"}
+                     "soundtest|set_tts_default|speed|karaoke|voice|mode|"
+                     "card_create|card_delete|card_rename"}

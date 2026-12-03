@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.material.Button
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -107,6 +108,13 @@ fun SettingsScreen(
     context: Context,
     settings: AppSettings,
     speak: SpeakAloud,
+    // GEAR MEANS THE ROOT (owner 2026-11-11): true = the wearer opened Settings themselves
+    // (gear lane, ⚙ button, /settings) — do NOT hijack to the Pair page even while the pair
+    // gate is up; the auto-takeover path (pairTookOver) passes false and still lands Pair.
+    openAtRoot: Boolean = false,
+    // BACK UNWINDS ONE LEVEL (owner 2026-11-11): report whether this screen has anything to
+    // pop, so MainActivity can stand its ring handler down while we handle back ourselves.
+    onUnwindChanged: (Boolean) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     var baseUrl by remember { mutableStateOf("") }
@@ -194,11 +202,19 @@ fun SettingsScreen(
     // hub of nav rows; every section lives on its own page. Sections below are UNCHANGED logic,
     // just wrapped in `if (page == …)` — same state, same prefs, same behavior.
     var page by remember { mutableStateOf(SettingsPage.Root) }
+    // Enrollment is a FULL PAGE of the Voice page, not a Dialog: this watch's
+    // floating IME rises over activity-window fields (chat, prompt editor) and
+    // stays deaf inside Dialog windows (owner: 'click the box, nothing happens').
+    var enrolling by remember { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = enrolling) { enrolling = false }
     androidx.activity.compose.BackHandler(enabled = page != SettingsPage.Root) { page = page.up() }
+    LaunchedEffect(page, enrolling) { onUnwindChanged(enrolling || page != SettingsPage.Root) }
     // PAIR GATE (SPEC §4): first launch (empty registry) and engine edges into NEEDS_AUTH request
     // the Pair screen — this edge lands the page. Cleared on pickup (Graph.pairApplyPickup).
+    // v0.10.1: a MANUAL open (openAtRoot) is the wearer asking for the hub — the gate may not
+    // hijack a requested page; the pairing takeover opens with openAtRoot=false as before.
     val pairNow by WearApp.Graph.pairRequested.collectAsState()
-    LaunchedEffect(pairNow) { if (pairNow) page = SettingsPage.Pair }
+    LaunchedEffect(pairNow, openAtRoot) { if (pairNow && !openAtRoot) page = SettingsPage.Pair }
     // KNOCK the funnel ONCE: begin → show the gateway's code → poll with backoff → ack (client
     // pair() owns the whole loop; a 429 backs off, never burns the code). The device secret is
     // generated fresh per knock and never leaves this process except inside the POST/poll body.
@@ -264,35 +280,45 @@ fun SettingsScreen(
     fun settingsGwHost(): String =
         runCatching { android.net.Uri.parse(baseUrl).host.orEmpty() }.getOrDefault("")
 
-    val settingsScroll = androidx.compose.foundation.rememberScrollState()
+    // OWNER 2026-11-11, post-research (SLC law): the settings surface IS a ScalingLazyColumn
+    // now — the same viewport-sized list Chat/Sessions use, so the #18 geometry problem above
+    // is structurally gone (node = viewport, ring math correct at every scroll depth), blank
+    // air scrolls (the "box around everything" law), and the touch bezel rides the SAME
+    // edgeScrollWalk the chat transcript uses. scalingParams pinned to identity ON PURPOSE:
+    // today the page emits its rows as one item of a hand-shaped Column; edge-scaling the
+    // block would shrink headers mid-scroll and read as a glitch. The row-itemized follow-up
+    // (each nav row its own item, system-settings fisheye live) is the post-deadline polish.
+    val settingsScroll = androidx.wear.compose.foundation.lazy.rememberScalingLazyListState()
     val edgeScope = rememberCoroutineScope()
-    // BATCH-5 #18 (owner: *"it's not working on the agent screen… let me check the settings
-    // screens… it's not working there… voice out has a really long list… not working there
-    // either"*): the gesture lived ON the scrolled Column, whose layout node measures as tall
-    // as its CONTENT — the ring geometry then computed a ~480×900 ellipse on a 480 px face, so
-    // only touches near the TOP rim ever counted, and they drifted further off the deeper the
-    // page scrolled (positions ride the node origin, which scrolls away). Chat/Sessions kept
-    // working because a ScalingLazyColumn node IS viewport-sized. The gesture now rides a
-    // viewport-sized wrapper: ring = the real round face, every page, every scroll position.
-    Box(
+    // Parent frame: the list is the page; the enrollment overlay (IME law) draws ON TOP of it,
+    // same visual stack the old Box host had.
+    Box(modifier = Modifier.fillMaxSize()) {
+    ScalingLazyColumn(
+        state = settingsScroll,
         modifier = Modifier
             .fillMaxSize()
             // BATCH-6 #29 (owner: "the main settings screen… does not work with the bezel
             //  scrolling"): it DID circle — at the chat's reading gear, ~50 px a real-finger
             //  stroke, invisible on a button list. Dense surfaces circle at 2f, like Sessions.
-            .edgeCircleScroll(speed = 2f) { total -> edgeScope.launch { settingsScroll.scrollBy(total) } },
+            .edgeCircleScroll(speed = 2f) { total -> edgeScope.launch { settingsScroll.edgeScrollWalk(total) } },
+        // Owner on-device note (v0.10.10): the page OPENED parked at About — auto-centering was
+        // pulling the tall single item up. The list starts at the TOP and scrolls down from there.
+        autoCentering = null,
+        // Scaling params at DEFAULT (Sessions idiom): the system-settings fisheye the owner
+        // asked for comes free — center row full size, edges shrink+fade toward the rim.
     ) {
+    item {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             // BATCH-4 #6, owner-corrected: NO viewport band (roundSafe removed) and no pre-scroll
             // padding either — the scroll strip is the WHOLE face, exactly like chat ("cutting off
             // stuff at the top and the bottom of the screen, which is dumb… like you did on the
-            // chat window initially"). The buffer is CONTENT padding after the scroll: think of a
+            // chat window initially). The buffer is CONTENT padding after the scroll: think of a
             // web page with extra blank lines at the end — the text flows through the rim zone
             // while you read, and the LAST line comes to rest in the meat of the circle.
-            .padding(horizontal = 20.dp)
-            .verticalScroll(settingsScroll)
+            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .padding(bottom = 40.dp)
             // BATCH-7: 12.dp was fine at the owner's 1.81× text scale, but at default scale the
             // page title lands dead-center under OneUI's persistent clock pill (About proved it).
             // Clear the pill band on EVERY page, at every font scale.
@@ -304,7 +330,8 @@ fun SettingsScreen(
 
         if (page != SettingsPage.Root) {
             Column(
-                modifier = Modifier.fillMaxWidth().clickable { page = page.up() },
+                modifier = Modifier.fillMaxWidth().clickable {
+                    if (enrolling) enrolling = false else page = page.up() },
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) { Text(if (page.up() == SettingsPage.Root) "‹  all settings" else "‹  " + page.up().title.lowercase(), style = MaterialTheme.typography.caption2) }
             Spacer(Modifier.height(6.dp))
@@ -1088,6 +1115,15 @@ fun SettingsScreen(
                     }
                 }
             }
+            // ➕ NEW VOICE (owner 2026-11-10): enrollment lives on the WATCH, right under
+            // the voices it extends — name, one scripted take, hear it, retry or accept.
+            // Shows even when the library is EMPTY (a dead list gets its first voice here).
+            Button(
+                onClick = { enrolling = true },
+                modifier = Modifier.size(width = 140.dp, height = 36.dp),
+                colors = ButtonDefaults.buttonColors(
+                    backgroundColor = MaterialTheme.colors.primary.copy(alpha = 0.4f)),
+            ) { Text("➕ new voice", style = MaterialTheme.typography.button, maxLines = 1) }
         }
         // SPEECH INPUT lives on its own nested page now (batch-4 #13: Settings ▸ Voice in) —
         // the owner asked for the orb's default engine to be settable the same way voice-out
@@ -1117,6 +1153,24 @@ fun SettingsScreen(
                 }
             },
         )
+        // CHUNK (owner 2026-11-11, plugin v0.3.4): 'sentence' clips lag between draws and the
+        // voice shifts at every boundary; 'paragraph' — the shipped default — draws one
+        // paragraph per synthesis (over 900 chars it sentence-splits gateway-side, so first
+        // audio stays honest). Writes the SAME gateway-canonical doc the pane edits (rev'd,
+        // higher-rev-wins; an offline tap replays on next contact).
+        FieldLabel("chunk replies")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("sentence" to "sentence", "paragraph" to "paragraph").forEach { (id, label) ->
+                val chosen = gw.chunkMode == id
+                Button(
+                    onClick = { Thread { gw.setChunk(id); gwProbe++ }.start() },
+                    modifier = Modifier.size(width = 130.dp, height = 34.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        backgroundColor = if (chosen) MaterialTheme.colors.primary.copy(alpha = 0.5f)
+                        else MaterialTheme.colors.surface.copy(alpha = 0.4f)),
+                ) { Text(label, style = MaterialTheme.typography.button, maxLines = 1) }
+            }
+        }
         // ENGINE row (owner: "choose google/samsung/(other if exists)") — switching packages
         // rebuilds the live engine; its voices load right after.
         FieldLabel("engine")
@@ -1236,7 +1290,9 @@ fun SettingsScreen(
         if (page == SettingsPage.VoiceIn) {
             // SPEECH INPUT PROVIDER (batch-4 #8 picker, #13 page: the orb's default engine,
             // nested like Voice out). HONEST subtitles from domain/SttProviders (pure +
-            // JVM-tested); Vosk stays default — airplane mode must keep listening (SPEC §5).
+            // JVM-tested); gateway streaming is the first-run default (owner doctrine 2026-11-11),
+            // Local Vosk the optional offline fallback — GatewayStt auto-falls-back to it, so
+            // airplane mode keeps listening (SPEC §5).
             // The mic path resolves the pick on every startListening (WearApp.Graph.sttNow),
             // so a pick is live immediately, no restart.
             FieldLabel("🎙 speech input")
@@ -1477,7 +1533,19 @@ fun SettingsScreen(
             StatusLine("author", "Clayton Young")
         }
     }
-    } // Box (batch-5 #18 edge-scroll host)
+    } // item
+    } // ScalingLazyColumn
+        // ENROLLMENT OVERLAY (owner IME law): rendered in the ACTIVITY window as a
+        // full-screen sheet over the settings surface — the Wear floating keyboard
+        // rises here exactly as it does in chat; inside androidx Dialog windows on
+        // this watch it stays mute (proven twice, 2026-11-11). Lives in the PARENT Box
+        // scope (after the list closes) so it paints over the list, SLC-legal.
+        if (enrolling && page == SettingsPage.Voice) {
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colors.background)) {
+                VoiceEnroll(onClose = { enrolling = false; gwProbe++ }, agent = agentNow)
+            }
+        }
+    } // parent Box (SLC frame + enrollment overlay on top)
 }
 
 /**

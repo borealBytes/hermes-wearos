@@ -112,6 +112,29 @@ def _get_secret(name: str) -> Optional[str]:
         return None
 
 
+def _get_secret_for(profile: str, name: str) -> Optional[str]:
+    """Secret read for a KNOWN profile, safe on plugin-owned threads.
+
+    Pairing transactions run on a plugin thread that carries no request secret
+    scope; under the multiplexing gateway get_secret() then fails closed (the
+    container rig proved this — host dev machines masked it because the launch
+    env carried the key). Build that profile's own file scope explicitly
+    (.env + external secrets layered, the same builder the gateway middleware
+    uses) instead of guessing from the ambient environment.
+    """
+    val = _get_secret(name)
+    if val:
+        return val
+    home = _profile_home(str(profile or "default"))
+    if home is None:
+        return None
+    try:
+        from agent.secret_scope import build_profile_secret_scope
+        return build_profile_secret_scope(home).get(name)
+    except Exception:
+        return None
+
+
 def _cfg(key: str, default: Any = None) -> Any:
     if _CTX is None:
         return default
@@ -119,13 +142,17 @@ def _cfg(key: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
-def _cred() -> tailscale.Credential:
-    """Prefer the least-privilege OAuth client; fall back to the personal API token."""
+def _cred(profile: str = "") -> tailscale.Credential:
+    """Prefer the least-privilege OAuth client; fall back to the personal API
+    token. Secret reads are profile-scoped (see _get_secret_for): pairing
+    transactions run on plugin threads without a request secret scope, so the
+    fallback builds the owning profile's file scope explicitly."""
+    who = str(profile or _running_profile())
     client_id = str(_cfg("tailscale_oauth_client_id", "") or "")
-    client_secret = _get_secret("tailscale_oauth_client_secret") or ""
+    client_secret = _get_secret_for(who, "tailscale_oauth_client_secret") or ""
     if client_id and client_secret:
         return tailscale.Credential(client_id=client_id, client_secret=client_secret)
-    token = _get_secret("tailscale_api_token") or ""
+    token = _get_secret_for(who, "tailscale_api_token") or ""
     if not token:
         raise tailscale.CredentialMissing(
             "no Tailscale credential configured — set plugins.entries.wearos.settings."
@@ -134,8 +161,8 @@ def _cred() -> tailscale.Credential:
     return tailscale.Credential(api_token=token)
 
 
-def _client() -> tailscale.TailnetClient:
-    return tailscale.TailnetClient(_cred(), tailnet=str(_cfg("tailnet", "") or "-"))
+def _client(profile: str = "") -> tailscale.TailnetClient:
+    return tailscale.TailnetClient(_cred(profile), tailnet=str(_cfg("tailnet", "") or "-"))
 
 
 def _running_profile() -> str:
@@ -215,7 +242,7 @@ def _engine() -> pairing.PairingEngine:
 
 
 def _mint_key(profile: str) -> tuple[str, str]:
-    client = _client()
+    client = _client(profile)
     key = client.mint_enrollment_key(tag=str(_cfg("watch_tag", "tag:hermes-watch")),
                                      expiry=str(_cfg("key_expiry", "24h")))
     return key, client.last_key_id
@@ -599,6 +626,10 @@ def _lane_voice(action: str, method: str, body: dict, node: dict,
     if action == "card_delete":
         return 200, voiceout.delete_card(
             re.sub(r"[^a-z0-9-]", "", str(body.get("card_id") or ""))[:64])
+    if action == "card_rename":
+        return 200, voiceout.rename_card(
+            re.sub(r"[^a-z0-9-]", "", str(body.get("card_id") or ""))[:64],
+            str(body.get("label") or ""))
     if action == "synthesize":
         import base64
         r = voiceout.synthesize(str(body.get("text") or "")[:4000],
@@ -818,11 +849,21 @@ def local_checks() -> dict:
                             text=True, timeout=5)
         text = (fs.stdout or "") + (fs.stderr or "")
         funneled = f":{port}" in text.replace("127.0.0.1", "")
+        # Node-renamed trap (tailnet move, 2026-11-11): the serve config survives
+        # a rejoin under its OLD name — the door looks funneled but the watch
+        # knocks a dead URL. Demand THIS node's name in the funnel output.
+        self_name = str(st.get("DNSName") or "").split(".")[0:2]
+        renamed = funneled and len(self_name) == 2 and \
+                  (f"{self_name[0]}.{self_name[1]}" not in text)
         checks["funnel"] = {
-            "ok": funneled,
-            "detail": ("fronts 127.0.0.1:" + str(port)) if funneled else
-                      ("not fronting the door — " + text.strip().splitlines()[0:1][0]
-                       if text.strip() else "not fronting the door"),
+            "ok": funneled and not renamed,
+            "detail": (f"fronts {st.get('DNSName', '?')} -> 127.0.0.1:{port}"
+                       if funneled and not renamed else
+                       ("funnel still names the OLD host — the node was renamed/"
+                        "moved networks; re-run `hermes watch setup --fix serve`"
+                        if renamed else
+                        ("not fronting the door — " + text.strip().splitlines()[0:1][0]
+                         if text.strip() else "not fronting the door"))),
             "fix": "hermes watch setup --fix serve",
         }
     except Exception as exc:
@@ -881,29 +922,9 @@ def _profile_inventory(max_age: float = 10.0) -> list:
     hit = _INVENTORY_CACHE.get("inv")
     if hit and now - hit[0] < max_age:
         return hit[1]
-    hermes = shutil.which("hermes")
 
     def _row(name: str) -> dict:
-        row = {"name": name, "enabled": False, "visible": False, "version": "",
-               "source": ""}
-        if hermes:
-            argv = ([hermes] if name == "default" else [hermes, "-p", name]) + \
-                   ["plugins", "list", "--json"]
-            try:
-                res = subprocess.run(argv, capture_output=True, text=True, timeout=30,
-                                     stdin=subprocess.DEVNULL,
-                                     env=_clean_env())
-                rows = json.loads(res.stdout) if res.returncode == 0 else []
-                for r in rows if isinstance(rows, list) else []:
-                    if str(r.get("name", "")) == "wearos":
-                        row.update({"enabled": r.get("status") == "enabled",
-                                    "visible": True,
-                                    "version": str(r.get("version") or ""),
-                                    "source": str(r.get("source") or "")})
-                        break
-            except (subprocess.SubprocessError, OSError, ValueError):
-                pass
-        return row
+        return _inventory_row(name)
 
     names = _all_profile_names()
     if len(names) > 1:
@@ -916,6 +937,51 @@ def _profile_inventory(max_age: float = 10.0) -> list:
         out = [_row(n) for n in names]
     _INVENTORY_CACHE["inv"] = (now, out)
     return out
+
+
+def _inventory_row(name: str) -> dict:
+    """One profile's wearos-plugin state, read straight from the CLI (the same
+    source the fan-out uses). Module-level so the /enable handler can patch a
+    single row WITHOUT waiting on a full rescan."""
+    hermes = shutil.which("hermes")
+    row = {"name": name, "enabled": False, "visible": False, "version": "",
+           "source": ""}
+    if hermes:
+        argv = ([hermes] if name == "default" else [hermes, "-p", name]) + \
+               ["plugins", "list", "--json"]
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=30,
+                                 stdin=subprocess.DEVNULL,
+                                 env=_clean_env())
+            rows = json.loads(res.stdout) if res.returncode == 0 else []
+            for r in rows if isinstance(rows, list) else []:
+                if str(r.get("name", "")) == "wearos":
+                    row.update({"enabled": r.get("status") == "enabled",
+                                "visible": True,
+                                "version": str(r.get("version") or ""),
+                                "source": str(r.get("source") or "")})
+                    break
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+    return row
+
+
+def refresh_inventory_row(profile: str) -> None:
+    """Post-mutation SYNC half (the owner's 'checkbox flashes' round two,
+    2026-11-10 ~18:20): serve-stale + background fan-out converges the clicked
+    row in seconds — but 'seconds' already reads as broken when the box jumps
+    back. Re-read the MUTATED profile alone (one CLI, ~1-2 s) and splice it into
+    the cached snapshot; the full fan-out still runs behind it to catch drift on
+    the others."""
+    row = _inventory_row(profile)
+    hit = _INVENTORY_CACHE.get("inv")
+    if hit is not None:
+        rows = [{**r, **row} if r.get("name") == profile else r for r in hit[1]]
+        if not any(r.get("name") == profile for r in rows):
+            rows.append(row)  # brand-new profile enabled from the pane: the row
+                              # must exist NOW, not after the fan-out catches up
+        _INVENTORY_CACHE["inv"] = (hit[0], rows)
+    invalidate_inventory()
 
 
 _INVENTORY_LOCK = threading.Lock()
@@ -978,6 +1044,46 @@ def _clean_env() -> dict:
     return env
 
 
+_TAILNET_CACHE: dict = {"stamp": 0.0, "out": None}
+
+
+def tailnet_gateway_url(ttl: float = 60.0) -> dict:
+    """The address the WATCH user must type (Settings ▸ Gateways) — derived,
+    never narrated (owner ruling 2026-11-10): `tailscale status --json` →
+    Self.DNSName (MagicDNS FQDN, trailing dot trimmed) → http://<fqdn>:8642.
+    60 s cache (the pane polls /status every few seconds). Honest empties:
+    {'reason': 'tailscale-missing'} when the CLI is absent, 'not-logged-in'
+    when it reports no self node."""
+    now = time.time()
+    if _TAILNET_CACHE["out"] is not None and now - _TAILNET_CACHE["stamp"] < ttl:
+        return _TAILNET_CACHE["out"]
+    out: dict
+    exe = shutil.which("tailscale")
+    if not exe:
+        out = {"reason": "tailscale-missing"}
+    else:
+        try:
+            done = subprocess.run([exe, "status", "--json"], capture_output=True,
+                                  timeout=4, env=_clean_env(), stdin=subprocess.DEVNULL)
+            raw = done.stdout
+            txt = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+            self_node = (json.loads(txt).get("Self") or {}) if done.returncode == 0 else {}
+            fqdn = str(self_node.get("DNSName") or "").strip().rstrip(".")
+            if fqdn:
+                # minimal-input law (owner 2026-11-11, fresh-person test): the
+                # pair host the pane shows drops the trailing '.ts.net' — the
+                # MagicDNS-relative form (device.tailnet) resolves inside the
+                # tailnet and is what belongs on the watch's keyboard.
+                out = {"gateway_url": f"http://{fqdn.lower()}:8642",
+                       "host": fqdn.lower().removesuffix(".ts.net")}
+            else:
+                out = {"reason": "not-logged-in"}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            out = {"reason": "tailscale-error"}
+    _TAILNET_CACHE.update(stamp=now, out=out)
+    return dict(out)
+
+
 def _install_source_ref() -> tuple[str, str]:
     """(source, 40-hex revision) of THIS plugin per the install metadata at
     <HERMES_HOME>/plugins/.install-metadata.json — the pin the pane itself runs
@@ -991,17 +1097,33 @@ def _install_source_ref() -> tuple[str, str]:
         return "", ""
 
 
+def _profile_pin(profile: str) -> str:
+    """40-hex revision the TARGET profile has wearos pinned at ('' when it has
+    no install metadata). default lives at <home>/plugins, named profiles at
+    <home>/profiles/<p>/plugins — same file core writes on install."""
+    home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
+    base = home / "plugins" if profile in ("", "default") else home / "profiles" / profile / "plugins"
+    try:
+        meta = json.loads((base / ".install-metadata.json").read_text("utf-8"))
+        return str((meta.get("wearos") or {}).get("revision") or "")
+    except (OSError, ValueError):
+        return ""
+
+
 def delegate_enablement(profile: str, enable: bool) -> dict:
     """One checkbox = one fixed-argv `hermes -p <profile> plugins enable|disable
-    wearos` (review fix: no hand-rolled YAML editor; the CLI's consent flow runs, we
-    NEVER pass --yes; the value lives in core's hands).
+    wearos` (review fix: no hand-rolled YAML editor; the CLI's consent flow runs,
+    we NEVER pass --yes; the value lives in core's hands).
 
-    Enable self-heals (owner ruling 2026-11-10 ~17:05, the 'Where Agent flashes'
-    report): a named profile that never INSTALLS wearos answers 'No plugin named',
-    which used to just flash the checkbox back. When that happens and the pane's
-    own install metadata names the repo+ref, we install from that exact pin (same
-    consent flags the pane's Enable-all uses — --yes rides the pinned community
-    source, --force matches how the owner re-pins) and retry the enable once."""
+    Catalog review round 2 (Nous #151546) retired the enable self-heal from the
+    owner ruling of 2026-11-10: a named profile that never INSTALLS wearos
+    answered 'No plugin named', and the old code installed from the pane's pin
+    with --yes — which skipped core's install consent and could downgrade a
+    newer catalog pin. Now that case answers ok=False with the EXACT install
+    command (verb 'install'), and revision drift after a good enable is
+    REPORTED in the note with the exact `plugins update` command. The 'Where
+    Agent flashes' complaint is answered by the pane rendering that command
+    inline, not by a silent install."""
     profile = re.sub(r"[^a-z0-9_-]", "", str(profile or "").strip().lower())[:64]
     if not profile:
         return {"name": profile, "error": "profile name is required"}
@@ -1017,32 +1139,35 @@ def delegate_enablement(profile: str, enable: bool) -> dict:
     except (subprocess.SubprocessError, OSError) as exc:
         return {"name": profile, "error": f"{verb} failed: {exc}"}
     text = ((out.stdout or "") + (out.stderr or "")).strip()
+    _note = ""
     if verb == "enable" and out.returncode != 0 and "No plugin named" in text:
+        # Catalog review round 2 (Nous #151546): the plugin no longer
+        # self-installs into foreign profiles with --yes — core's install
+        # consent belongs to a human. The pane shows the exact command instead.
         repo, ref = _install_source_ref()
-        if repo and re.fullmatch(r"[0-9a-f]{40}", ref or ""):
-            try:
-                inst = subprocess.run(
-                    prefix + ["plugins", "install", repo, "--force",
-                              "--ref", ref, "--yes"],
-                    capture_output=True, text=True, timeout=180,
-                    stdin=subprocess.DEVNULL, env=_clean_env())
-            except (subprocess.SubprocessError, OSError) as exc:
-                return {"name": profile, "ok": False, "verb": "install",
-                        "detail": f"auto-install failed: {exc}"}
-            if inst.returncode == 0:
-                try:
-                    out = subprocess.run(argv, capture_output=True, text=True,
-                                         timeout=60, stdin=subprocess.DEVNULL,
-                                         env=_clean_env())
-                except (subprocess.SubprocessError, OSError) as exc:
-                    return {"name": profile, "error": f"{verb} failed: {exc}"}
-                text = ((out.stdout or "") + (out.stderr or "")).strip()
-            else:
-                return {"name": profile, "ok": False, "verb": "install",
-                        "detail": ("auto-install failed: "
-                                   + ((inst.stdout or "") + (inst.stderr or "")).strip()[-400:])}
+        return {"name": profile, "ok": False, "verb": "install",
+                "detail": f"not installed for {profile} — run: hermes -p {profile} "
+                          "plugins install "
+                          f"{repo or 'borealBytes/hermes-wearos-plugin'}"
+                          + (f" --ref {ref}" if re.fullmatch(r"[0-9a-f]{40}", ref or "")
+                             else "")}
+    if verb == "enable" and out.returncode == 0:
+        # Drift is REPORTED, not force-fixed (catalog review round 2): a forced
+        # re-pin could downgrade a profile already on a newer pin and its --yes
+        # skipped core's install consent. The checkbox enables; updating bytes
+        # is the owner's `plugins update` in their own shell.
+        _note = ""
+        _, canonical = _install_source_ref()
+        if re.fullmatch(r"[0-9a-f]{40}", canonical or ""):
+            was = _profile_pin(profile)
+            if was and was != canonical:
+                _note = (f" (runs {was[:7]}, pane at {canonical[:7]} — "
+                         f"hermes{' -p ' + profile if profile != 'default' else ''}"
+                         " plugins update wearos to sync)")
+            elif not was:
+                _note = " (no install metadata to verify)"
     return {"name": profile, "ok": out.returncode == 0, "verb": verb,
-            "detail": text[-600:] or ("done" if out.returncode == 0 else "failed")}
+            "detail": (text[-600:] or ("done" if out.returncode == 0 else "failed")) + _note}
 
 
 # ── claim door lifecycle ───────────────────────────────────────────────────────
@@ -1077,13 +1202,13 @@ def _await_pickup(code: str, timeout: float) -> str:
     deadline = time.time() + timeout
     eng = _engine()
     while time.time() < deadline:
-        for rec in eng.pending_list():
-            if rec.get("code") == code:
-                if rec.get("state") == "pending":
-                    return "unknown"  # record vanished under the tombstone
-                break
-        else:
-            return "delivered"  # not in the live list anymore: retired or acked
+        st = eng.state_of_code(code)
+        if st is None:
+            return "delivered"  # retired or acked — no longer a live record
+        if st != "approved":
+            # still pending under a code we already claimed with: another
+            # client's minted first (the tombstone case the old list guarded)
+            return "unknown"
         time.sleep(1.0)
     return "waiting"
 
@@ -1305,7 +1430,8 @@ def _tool_watch_status(args: dict, **kw) -> str:
 
 def _tool_watch_pair(args: dict, **kw) -> str:
     """No arguments at all (review fix): the model opens the pairing WINDOW and reads
-    status — it can neither mint nor approve nor see a claim it can act on."""
+    status — it can neither mint nor approve nor see a claim it can act on. Reports
+    HOW MANY watches are waiting, never a code (review law, audit 2026-11-11 C2)."""
     if args:
         return json.dumps({"error": "watch_pair takes no arguments — the pairing code "
                                     "is typed by a human at the gateway, never by a model"})
@@ -1313,6 +1439,7 @@ def _tool_watch_pair(args: dict, **kw) -> str:
     return json.dumps({
         "pairing_window": {"profile": state["profile"],
                            "seconds_left": max(0, int(state["until"] - time.time()))},
+        "waiting": len(pairing_state()["pending"]),
         "how": "tap Pair on the watch — it shows a 6-digit code; the HUMAN types it at "
                "the gateway (hermes watch pair <CODE> or /pair <CODE> on the computer). "
                "The code never passes through a model.",
@@ -1374,7 +1501,7 @@ def _cmd_pair(raw_args: str, platform: str = "", **kw) -> str:
         lines = [f"pairing window: OPEN for {w['seconds_left']}s as agent {w['profile']}"
                  if w else "pairing window: CLOSED (this command opens it)"]
         for p in st["pending"]:
-            lines.append(f"  code {p['code']} → {p['label']!r} [{p['state']}, "
+            lines.append(f"  waiting: {p['label']!r} [{p['state']}, "
                          f"{p['seconds_left']}s]")
         lines.append("usage: /pair <6-digit code> — after tapping Pair on the watch")
         return "\n".join(lines)
@@ -1453,21 +1580,20 @@ def _cli_pair(args) -> None:
     print("waiting for the watch to show its code (ctrl-c stops this; the window stays "
           "open; re-run to see it):")
     deadline = time.time() + 45
-    shown = ""
+    shown_ids = set()
     while time.time() < deadline:
-        for rec in eng.pending_list():
-            if rec["state"] == "pending" and rec["code"] != shown:
-                shown = rec["code"]
-                print(f"  code on the watch: {shown}  ({rec['label']!r})")
-            elif rec["state"] == "approved" and rec["code"] == shown:
-                print(f"  ✓ {shown} approved — waiting for pickup…")
-                shown = ""
-        if not shown and not eng.pending_list():
+        for rec in eng.pending_list():   # codes stay invisible here (Nous #151546)
+            if rec["state"] == "pending" and rec["pair_id"] not in shown_ids:
+                shown_ids.add(rec["pair_id"])
+                print(f"  watch waiting: {rec['label']!r} — read the code off "
+                      f"the watch, then: hermes watch pair <code>")
+            elif rec["state"] == "approved" and rec["pair_id"] in shown_ids:
+                print("  ✓ approved — waiting for pickup…")
+                shown_ids.discard(rec["pair_id"])
+        if not shown_ids and not eng.pending_list():
             time.sleep(1.0)
             continue
         time.sleep(1.0)
-    if shown:
-        print(f"if the watch is showing {shown}: hermes watch pair {shown}")
 
 
 def _cli_devices(args) -> None:
@@ -1564,6 +1690,44 @@ def _startup_pass() -> None:
                                                 for k, v in local_checks().items()})
 
 
+def set_tts_default() -> dict:
+    """Catalog review round 2 (Nous #151546): we do NOT write tts.provider at
+    plugin load anymore — a plugin rewriting a core setting on enable goes
+    silent for every TTS surface until the ~3.3 GB engine installs. The pane's
+    Voice-out card carries an explicit button that runs THIS and states what it
+    changes; an explicit pick already in config is never steamrolled. It also
+    guarantees the provider stays PRESENT in the desktop dropdown (core's
+    provider-option builder keeps the profile's ACTIVE provider name selectable
+    even when the plugin registry slice is process-local)."""
+    try:
+        import re as _re
+        home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+        cfg = os.path.join(home, "config.yaml")
+        txt = open(cfg, encoding="utf-8").read() if os.path.exists(cfg) else ""
+        m = _re.search(r"(?m)^tts:[ \t]*\r?\n((?:^[ \t].*(?:\r?\n|$))*)", txt)
+        if m and _re.search(r"(?m)^\s+provider\s*:", m.group(1)):
+            return {"ok": True, "detail": "tts.provider already set — left as you chose"}
+        prof = _re.sub(r"^.*profiles/", "", home).strip("/")
+        prof = prof if home.endswith(("profiles/" + prof,)) and "/profiles/" in home else "default"
+        hermes = shutil.which("hermes")
+        if not hermes:
+            return {"ok": False, "detail": "hermes CLI not on PATH"}
+        argv = ([hermes] if prof == "default" else [hermes, "-p", prof]) + \
+               ["config", "set", "tts.provider", "wearkit-gateway"]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return {"ok": False,
+                    "detail": "config set failed: "
+                              + ((r.stdout or "") + (r.stderr or "")).strip()[-200:]}
+        return {"ok": True,
+                "detail": f"tts.provider = wearkit-gateway for {prof} "
+                          "(needs the Voice-out engine installed to speak)"}
+    except Exception as exc:  # an explicit button answers honestly, never silently
+        logger.debug("wearos: tts default set failed", exc_info=True)
+        return {"ok": False, "detail": f"{exc}"}
+
+
 def register(ctx) -> None:
     """Entry point called by the Hermes plugin loader (docs: developer-guide/plugins)."""
     global _CTX
@@ -1583,6 +1747,8 @@ def register(ctx) -> None:
             import tts_provider            # type: ignore[no-redef]
         _singleton_alias(tts_provider)
         tts_provider.register(ctx)
+        # Catalog review round 2: NO config write at load. `set_tts_default()`
+        # runs only when the user presses the pane button that says what it does.
     except Exception:
         logger.warning("wearos: TTS provider registration skipped", exc_info=True)
     ctx.register_cli_command(

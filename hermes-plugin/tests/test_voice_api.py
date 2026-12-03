@@ -127,6 +127,7 @@ def test_stale_rev_watch_cannot_clobber(vlane):
 # ---------------------------------------------------------------- cards
 
 def test_card_create_wav_and_delete_round_trip(vlane):
+    import voiceout as vo
     wav = mkwav(4.0)
     st, card = http(vlane["base"], "POST", "/voice/card_create",
                     {"wav_b64": base64.b64encode(wav).decode(),
@@ -141,11 +142,98 @@ def test_card_create_wav_and_delete_round_trip(vlane):
     assert st == 200 and ctype == "audio/wav" and raw == wav
     st, snap = http(vlane["base"], "GET", "/voice/cards")
     assert cid in snap["cards"]                      # mirror snapshot lists it
+    # the pane still serves the script line for its own demo box.
+    assert snap["prompt"] == vo.SCRIPTED_PROMPT
+    st, auto = http(vlane["base"], "POST", "/voice/card_create",
+                    {"wav_b64": base64.b64encode(mkwav(5.0)).decode(),
+                     "label": "no transcript sent"})
+    assert st == 200 and auto["transcript"] == vo.SCRIPTED_PROMPT   # scripted default
+    # FREEFORM law (2026-11-11): the watch sends transcript "" — talk about
+    # anything — and pace comes back flagged as the envelope estimate it is.
+    st, free = http(vlane["base"], "POST", "/voice/card_create",
+                    {"wav_b64": base64.b64encode(mkwav(5.0)).decode(),
+                     "label": "freeform", "transcript": ""})
+    assert st == 200 and free["transcript"] == ""
+    assert free["rate_source"] == "syllabic-est"
+    # fixture AM = 3.1 Hz pulses → ~186 syl/min / 1.65 ≈ 113 wpm; band is wide.
+    assert 60 < free["ref_rate"] < 200, free["ref_rate"]
+    st, meas = http(vlane["base"], "POST", "/voice/card_create",
+                    {"wav_b64": base64.b64encode(mkwav(5.0)).decode(),
+                     "label": "scripted", "transcript": "one two three four"})
+    assert st == 200 and meas["rate_source"] == "measured"
+    # ...but when an ASR adapter can HEAR the take, the card stores the REAL
+    # words (owner 2026-11-11: don't guess the reference — Parakeet has it):
+    vo.register_transcriber("fake",
+                            lambda b, r: "sprayer window opens thursday six ten")
+    try:
+        st, heard = http(vlane["base"], "POST", "/voice/card_create",
+                         {"wav_b64": base64.b64encode(mkwav(5.0)).decode(),
+                          "label": "heard", "transcript": ""})
+    finally:
+        vo._TRANSCRIBERS.pop("fake", None)
+    assert st == 200
+    assert heard["transcript"] == "sprayer window opens thursday six ten"
+    assert heard["rate_source"] == "measured"        # exact word count, no estimate
+    http(vlane["base"], "POST", "/voice/card_delete", {"card_id": heard["card_id"]})
+    # A card that was born DEAF (engine busy at creation) gets its words on
+    # the next engine rise — backfill is automatic (owner 2026-11-11).
+    st, deaf = http(vlane["base"], "POST", "/voice/card_create",
+                    {"wav_b64": base64.b64encode(mkwav(5.0)).decode(),
+                     "label": "deaf", "transcript": ""})
+    assert st == 200 and deaf["rate_source"] == "syllabic-est"
+    vo.register_transcriber("late",
+                            lambda b, r: "the engine woke up and heard the words")
+    vo._PENDING_TRIED = False
+    try:
+        assert vo.transcribe_pending() >= 1   # deaf + any earlier freeform card
+    finally:
+        vo._TRANSCRIBERS.pop("late", None)
+    st, snap = http(vlane["base"], "GET", "/voice/cards")
+    assert snap["cards"][deaf["card_id"]]["transcript"] == \
+        "the engine woke up and heard the words"
+    assert snap["cards"][deaf["card_id"]]["rate_source"] == "measured"
+    http(vlane["base"], "POST", "/voice/card_delete", {"card_id": deaf["card_id"]})
+    # NAME IS DISPLAY TEXT: rename swaps the label, the id never moves.
+    st, doc = http(vlane["base"], "POST", "/voice/card_rename",
+                   {"card_id": cid, "label": "  dad  "})
+    assert st == 200 and doc["cards"][cid]["label"] == "dad"
+    st, snap = http(vlane["base"], "GET", "/voice/cards")
+    assert snap["cards"][cid]["label"] == "dad"      # every mirror sees it
+    st, doc = http(vlane["base"], "POST", "/voice/card_rename",
+                   {"card_id": "no-such-card", "label": "x"})
+    assert st == 500 or "no such" in str(doc.get("error", doc))
+    for junk in (free, meas):
+        http(vlane["base"], "POST", "/voice/card_delete", {"card_id": junk["card_id"]})
     st, doc = http(vlane["base"], "POST", "/voice/card_delete", {"card_id": cid})
     assert st == 200 and cid not in doc.get("cards", {})
+    st, doc2 = http(vlane["base"], "POST", "/voice/card_delete",
+                    {"card_id": auto["card_id"]})
+    assert st == 200
     st, raw, _ = http(vlane["base"], "GET",
                       f"/voice/card_wav?card_id={cid}", raw=True)
     assert st == 404
+
+
+def test_deleting_the_default_hands_it_to_the_newest_survivor(vlane):
+    # owner 2026-11-11: after deleting the checked voice the panel showed NO
+    # tick anywhere and looked broken — the default always lands on a
+    # survivor, and the runner's .codes.pt cache dies with its card.
+    import importlib
+    vo = importlib.import_module("voiceout")
+    st, older = http(vlane["base"], "POST", "/voice/card_create",
+                     {"wav_b64": base64.b64encode(mkwav(5.0)).decode(),
+                      "label": "older"})
+    st, newer = http(vlane["base"], "POST", "/voice/card_create",
+                     {"wav_b64": base64.b64encode(mkwav(6.0)).decode(),
+                      "label": "newer"})
+    vo.set_voice("__default__", older["card_id"])
+    cache = vo._root() / vo.CARDS_DIR / f"{older['card_id']}.wav.codes.pt"
+    cache.write_bytes(b"stale codes")
+    st, doc = http(vlane["base"], "POST", "/voice/card_delete",
+                   {"card_id": older["card_id"]})
+    assert st == 200
+    assert doc["voices"]["__default__"] == newer["card_id"]
+    assert not cache.exists()
 
 
 def test_card_rejects_a_two_second_clip_over_the_lane(vlane):
