@@ -48,11 +48,18 @@ LOCK = threading.RLock()
 
 
 def _root() -> Path:
+    # Gateway-canonical (owner ruling 2026-12-03 "one install, default profile"):
+    # ONE store regardless of which profile scoped the call — same collapse the
+    # pairing registry ships (pairing._default_home, caught live 2026-11-09).
+    # get_hermes_home() honours the host override / HERMES_HOME the tests sandbox
+    # with; a profile home (<root>/profiles/<name>) is folded back to <root>.
     try:
         from hermes_constants import get_hermes_home
         home = Path(get_hermes_home())
     except Exception:
         home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
+    if home.parent.name == "profiles":
+        home = home.parent.parent
     return home / "plugin-data" / "wearos" / "voiceout"
 
 

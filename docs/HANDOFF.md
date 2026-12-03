@@ -366,3 +366,21 @@ flashes): named profile without the plugin → auto-install from install-metadat
   from the envelope (`rate_source: syllabic-est`); scripted lane kept for seed pack + pane.
 - Display-name law shipped: invisible immutable card uuid; ✎ rename on the pane propagates
   (selected voices, dropdowns, watch list) through rev-bumped prefs.
+
+## 2026-12-03 ~11:45 — single-home data root (owner: "one Wear Kit, default profile")
+- Symptom: pane ▶ spoke on the GPU but desktop read-aloud toasted "NeuTTS Air not
+  installed", and the wear-profile Settings dropdown had lost wearkit-gateway.
+  Cause: tts_air/voiceout/align_parakeet `_root()` resolved get_hermes_home(),
+  which is profile-scoped — any call scoped to a secondary profile probed
+  `profiles/<p>/plugin-data/wearos/...` and honestly reported an empty store.
+  Fix: fold `<root>/profiles/<name>` back to `<root>` in all three `_root()`
+  (same collapse pairing._default_home ships since 2026-11-09). Tests: 97 green
+  (voiceout/tts_air/pairing/align/voice/tts_provider suites).
+- Wear profile retired from the Wear Kit: plugins/wearos copy + plugin-data +
+  enabled/entries blocks deleted (config.yaml.bak-preconsolidate kept). Watch
+  pairs as default already (pairing.json device profile=default).
+- Runtime repair (not code): source.json had drifted to gateway=official-q8 when
+  the built-in NeuTTS provider's model select rendered at 11:30; official Q8 is
+  gated and not on disk -> model check false. Reset to community-q8 (installed,
+  hash-pinned). If the pane ever says "fetch the model" right after a provider
+  toggle, that's this again — re-point gateway at community-q8.
